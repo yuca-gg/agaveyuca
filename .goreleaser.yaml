@@ -1,0 +1,40 @@
+# yaml-language-server: $schema=https://goreleaser.com/static/schema.json
+#
+# The release build of AgaveYuca: agave-validator with the client of the
+# Yuca block builder, from this jito-solana fork.
+#
+# The release profile is overridden with the settings of
+# [profile.release-with-lto] in Cargo.toml (fat LTO, one codegen unit), the
+# profile production validator binaries ship with; the env overrides keep a
+# local `cargo build --release` fast. .cargo/config.toml targets x86-64-v2,
+# Agave's minimum.
+version: 2
+project_name: agaveyuca
+
+builds:
+  - id: agave-validator
+    builder: rust
+    command: build
+    binary: agave-validator
+    targets: [x86_64-unknown-linux-gnu]
+    env:
+      - CARGO_PROFILE_RELEASE_LTO=fat
+      - CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
+    flags:
+      - --release
+      - --locked
+      - --package=agave-validator
+      - --bin=agave-validator
+
+archives:
+  - formats: [binary]
+    name_template: "{{ .Binary }}-{{ .Os }}-{{ .Arch }}"
+
+release:
+  make_latest: false
+  header: |
+    Built from agaveyuca {{ .Tag }} ({{ .ShortCommit }}), rust {{ .Env.RUST_VERSION }}: `agave-validator-linux-amd64`
+    (jito-solana with the Yuca client, x86-64-v2, needs glibc 2.38 or newer).
+
+changelog:
+  disable: true

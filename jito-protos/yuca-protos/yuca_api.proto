@@ -1,0 +1,90 @@
+syntax = "proto3";
+
+package yuca_api;
+
+import "yuca_types.proto";
+
+/// Top-level API request/response types live here; other types are in yuca_types.proto
+
+// Request to get an authentication challenge to sign
+message AuthChallengeRequest {}
+
+// Response containing the challenge to sign
+message AuthChallengeResponse {
+  string challenge_to_sign = 1;
+}
+
+// Request to get the builder configuration
+message ConfigRequest {}
+
+message ConfigResponse {
+  yuca_types.YucaConfig yuca_config = 2;
+}
+
+// Message sent by the leader's validator to the builder
+message SchedulerMessage {
+  oneof versioned_msg {
+    SchedulerMessageV0 v0 = 1;
+  }
+}
+
+message SchedulerMessageV0 {
+  oneof msg {
+    yuca_types.ValidatorHeartBeat heart_beat = 1;
+    yuca_types.LeaderState leader_state = 2;
+    yuca_types.MultipleAtomicTxnBatchResult multiple_atomic_txn_batch_result = 3;
+    yuca_types.AuthProof auth_proof = 4;
+    yuca_types.Pong pong = 5;
+  }
+}
+
+// Response sent by the builder to the leader's validator
+message SchedulerResponse {
+  oneof versioned_msg {
+    SchedulerResponseV0 v0 = 1;
+  }
+}
+
+message SchedulerResponseV0 {
+  oneof resp {
+    yuca_types.BuilderHeartBeat heart_beat = 1;
+    yuca_types.MultipleAtomicTxnBatch multiple_atomic_txn_batch = 2;
+    yuca_types.Ping ping = 3;
+  }
+}
+
+// Message sent by the leader's validator on a ForwardBundles stream: first the
+// AuthProof that opened its scheduler stream, then bundles only.
+message ForwardBundlesMessage {
+  oneof msg {
+    yuca_types.AuthProof auth_proof = 1;
+    yuca_types.ForwardedBundle forwarded_bundle = 2;
+  }
+}
+
+// Sent by the builder when it ends a ForwardBundles stream.
+message ForwardBundlesAck {
+  uint64 bundles_received = 1;
+}
+
+service YucaApi {
+  // Get an authentication challenge to sign and send within `stream SchedulerMessage`
+  // in order to authenticate the leader's validator and start receiving scheduling messages
+  rpc GetAuthChallenge(AuthChallengeRequest) returns (AuthChallengeResponse) {}
+
+  // Request the most recent configuration from the builder
+  rpc GetBuilderConfig(ConfigRequest) returns (ConfigResponse) {}
+
+  // Initialize the scheduler stream; a long-lived stream, bi-directional stream
+  // used for txn scheduling purposes
+  rpc InitSchedulerStream(stream SchedulerMessage) returns (stream SchedulerResponse) {}
+
+  // A stream of the Jito bundles the leader tees to the builder, apart from the
+  // scheduler stream: a bundle the builder holds (its next stage has no room)
+  // holds only its own stream, never LeaderState or batch results. The first
+  // message is the AuthProof of the leader's live scheduler stream, which binds
+  // this stream to that session: the builder refuses a proof that matches no
+  // live session, and ends the stream when the session ends. The leader may
+  // open several per session and spreads bundles across them.
+  rpc ForwardBundles(stream ForwardBundlesMessage) returns (ForwardBundlesAck) {}
+}

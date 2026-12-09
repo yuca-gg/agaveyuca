@@ -82,6 +82,8 @@ pub fn app<'a>(version: &'a str, default_args: &'a DefaultArgs) -> App<'a, 'a> {
         .subcommand(commands::blockstore::command())
         // bam subcommands
         .subcommand(commands::bam::command())
+        .subcommand(commands::yuca::set_command())
+        .subcommand(commands::yuca::get_command())
         // jito subcommands
         .subcommand(commands::block_engine::command())
         .subcommand(commands::relayer::command(default_args))

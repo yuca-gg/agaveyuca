@@ -35,6 +35,7 @@ use {
         tip_manager::TipManagerConfig,
         tpu::{Tpu, TpuSockets},
         tvu::{AlpenglowInitializationState, Tvu, TvuConfig, TvuSockets},
+        yuca_config::{self, YucaControl},
     },
     agave_event_system::{EventSystem, stream_policy::StreamPolicy},
     agave_jemalloc::group::ArenaGroup,
@@ -428,6 +429,8 @@ pub struct ValidatorConfig {
     pub multicast_receiver_address: Arc<ArcSwap<Option<SocketAddr>>>,
     pub tip_manager_config: TipManagerConfig,
     pub bam_url: Arc<ArcSwap<Option<String>>>,
+    /// Some in Yuca mode, set at boot by `--yuca-builders`.
+    pub yuca: Option<Arc<YucaControl>>,
     /// Skips automatic multicast route detection and multicast receiver updates.
     pub disable_multicast_shred_check: bool,
 }
@@ -519,6 +522,7 @@ impl ValidatorConfig {
             multicast_receiver_address: Arc::default(),
             tip_manager_config: TipManagerConfig::default(),
             bam_url: Arc::default(),
+            yuca: None,
             disable_multicast_shred_check: false,
         }
     }
@@ -823,6 +827,13 @@ impl Validator {
     ) -> Result<Self> {
         if config.enable_scheduler_bindings && config.bam_url.load().is_some() {
             return Err(anyhow!("BAM conflicts with external scheduler bindings"));
+        }
+        if let Some(conflict) = yuca_config::startup_conflict(
+            config.yuca.is_some(),
+            config.bam_url.load().is_some(),
+            config.enable_scheduler_bindings,
+        ) {
+            return Err(anyhow!(conflict));
         }
 
         #[cfg(debug_assertions)]
@@ -1919,6 +1930,7 @@ impl Validator {
             bam_shred_receiver_addresses,
             config.multicast_receiver_address.clone(),
             config.bam_url.clone(),
+            config.yuca.clone(),
         );
 
         datapoint_info!(

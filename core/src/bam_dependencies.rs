@@ -1,12 +1,16 @@
 /// Dependencies that are needed for the BAM (Jito Scheduler Service) to function.
 /// All-in-one for convenience.
-use std::sync::{Arc, atomic::AtomicU8};
+use std::sync::{
+    Arc,
+    atomic::{AtomicU8, AtomicU64},
+};
 use {
     crate::{
         banking_stage::{committer::CommitTransactionDetails, consumer::Consumer},
         bundle_stage::bundle_account_locker::BundleAccountLocker,
         proxy::block_engine_stage::BlockBuilderFeeInfo,
         tip_manager::{TipManager, TipManagerError},
+        yuca_manager::RetiredBatches,
     },
     arc_swap::ArcSwap,
     jito_protos::proto::{
@@ -69,6 +73,12 @@ pub struct BamDependencies {
     pub bam_node_pubkey: Arc<ArcSwap<Pubkey>>,
     pub bam_tpu_info: Arc<ArcSwap<Option<(std::net::SocketAddr, std::net::SocketAddr)>>>,
     pub bam_shred_receiver_addresses: Arc<ArcSwap<ShredReceiverAddresses>>,
+    /// Yuca: the batches the scheduler drops before they run; none under BAM.
+    pub yuca_retired: Arc<RetiredBatches>,
+    /// Yuca: the batch results the BAM path dropped because `outbound_sender` was full or closed,
+    /// so their batches are never answered. Counted under BAM too, reported only by the Yuca
+    /// client.
+    pub yuca_results_dropped: Arc<AtomicU64>,
 }
 
 /// Why tip programs could not be prepared on a Bank.

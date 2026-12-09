@@ -59,6 +59,14 @@ pub mod vote_simulator;
 pub mod voting_service;
 pub mod warm_quic_cache_service;
 pub mod window_service;
+pub mod yuca_bundle_stage;
+pub mod yuca_config;
+pub mod yuca_convert;
+pub mod yuca_hooks;
+pub mod yuca_ingress;
+pub mod yuca_leader_state;
+pub mod yuca_manager;
+pub mod yuca_session;
 
 #[macro_use]
 extern crate log;

@@ -223,9 +223,11 @@ impl BamManager {
                         continue;
                     }
 
-                    // Set ClientId to 'JitoSolana'
+                    // Set ClientId back to this build's
                     if bam_client_id_set {
-                        dependencies.cluster_info.set_client_id(ClientId::JitoLabs);
+                        dependencies
+                            .cluster_info
+                            .set_client_id(ClientId::this_client());
                         bam_client_id_set = false;
                     }
 

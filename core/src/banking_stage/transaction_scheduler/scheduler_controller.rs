@@ -1494,6 +1494,7 @@ mod tests {
             bam_enabled.clone(),
             bundle_receiver,
             response_sender.clone(),
+            Arc::default(),
             bank_forks.read().unwrap().sharable_banks(),
             None,
             HashSet::default(),

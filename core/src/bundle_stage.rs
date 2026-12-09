@@ -19,6 +19,7 @@ use {
         packet_bundle::VerifiedPacketBundle,
         proxy::block_engine_stage::BlockBuilderFeeInfo,
         tip_manager::TipManager,
+        yuca_bundle_stage::YucaBundleKeeper,
     },
     agave_votor::slot_clock::SharedAlpenglowSlotClock,
     ahash::HashSet,
@@ -53,7 +54,7 @@ use {
 
 pub mod bundle_account_locker;
 mod bundle_consumer;
-mod bundle_storage;
+pub(crate) mod bundle_storage;
 const MAX_BUNDLE_RETRY_DURATION: Duration = Duration::from_millis(40);
 const SLOT_BOUNDARY_CHECK_PERIOD: Duration = Duration::from_millis(10);
 
@@ -310,6 +311,8 @@ impl BundleStage {
         bundle_account_locker: BundleAccountLocker,
         block_builder_fee_info: &Arc<ArcSwap<BlockBuilderFeeInfo>>,
         bam_enabled: Arc<AtomicU8>,
+        // Yuca drives `bam_enabled`, and the stage keeps the bundles that come meanwhile.
+        yuca_mode: bool,
         prioritization_fee_cache: Option<Arc<PrioritizationFeeCache>>,
         blacklisted_accounts: HashSet<Pubkey>,
     ) -> Self {
@@ -344,6 +347,7 @@ impl BundleStage {
                     tip_manager,
                     block_builder_fee_info,
                     bam_enabled,
+                    yuca_mode.then(YucaBundleKeeper::default),
                     cluster_info,
                 );
             })
@@ -368,6 +372,7 @@ impl BundleStage {
         tip_manager: TipManager,
         block_builder_fee_info: Arc<ArcSwap<BlockBuilderFeeInfo>>,
         bam_enabled: Arc<AtomicU8>,
+        mut yuca_bundles: Option<YucaBundleKeeper>,
         cluster_info: Arc<ClusterInfo>,
     ) {
         let mut last_metrics_update = Instant::now();
@@ -378,11 +383,19 @@ impl BundleStage {
 
         let mut last_tip_update_bank_id = None;
         while !exit.load(Ordering::Relaxed) {
-            let block_engine_processing = Self::block_engine_processing_enabled(
-                &bam_enabled,
-                &mut bundle_storage,
-                &mut bundle_stage_metrics,
-            );
+            let block_engine_processing = match yuca_bundles.as_mut() {
+                Some(keeper) => keeper.block_engine_processing(
+                    &bam_enabled,
+                    &mut bundle_storage,
+                    &decision_maker,
+                    &mut bundle_stage_metrics.num_bundles_cleared,
+                ),
+                None => Self::block_engine_processing_enabled(
+                    &bam_enabled,
+                    &mut bundle_storage,
+                    &mut bundle_stage_metrics,
+                ),
+            };
 
             if block_engine_processing
                 && (bundle_storage.unprocessed_bundles_len() > 0
@@ -413,10 +426,11 @@ impl BundleStage {
                 &mut bundle_storage,
                 &blacklisted_accounts,
                 &mut bundle_stage_metrics,
+                block_engine_processing,
             ) {
                 break;
             }
-            if !block_engine_processing {
+            if !block_engine_processing && yuca_bundles.is_none() {
                 bundle_stage_metrics.num_bundles_cleared += bundle_storage.clear() as u64;
             }
             let elapsed = start.elapsed();
@@ -461,12 +475,12 @@ impl BundleStage {
         bundle_storage: &mut BundleStorage,
         blacklisted_accounts: &HashSet<Pubkey>,
         bundle_stage_metrics: &mut BundleStageLoopMetrics,
+        block_engine_processing: bool,
     ) -> Result<(), RecvTimeoutError> {
-        let recv_timeout = if bundle_storage.unprocessed_bundles_len() > 0 {
-            Duration::from_millis(0)
-        } else {
-            Duration::from_millis(10)
-        };
+        let recv_timeout = Self::recv_timeout(
+            block_engine_processing,
+            bundle_storage.unprocessed_bundles_len(),
+        );
 
         let bundle = bundle_receiver.recv_timeout(recv_timeout)?;
         let BankPair {
@@ -495,6 +509,16 @@ impl BundleStage {
         }
 
         Ok(())
+    }
+
+    /// No wait while bundles are left to process. Yuca: with Block Engine processing off,
+    /// those the storage keeps for a hand-back are not, so the loop waits as with none.
+    fn recv_timeout(block_engine_processing: bool, unprocessed_bundles: usize) -> Duration {
+        if block_engine_processing && unprocessed_bundles > 0 {
+            Duration::ZERO
+        } else {
+            Duration::from_millis(10)
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1395,11 +1419,19 @@ mod tests {
         record_receiver: RecordReceiver,
         bundle_sender: Sender<VerifiedPacketBundle>,
         bundle_stage: BundleStage,
+        bam_enabled: Arc<AtomicU8>,
         _poh_recorder: Arc<RwLock<PohRecorder>>,
         _ledger_path: TempDir,
     }
 
     fn start_bundle_stage() -> BundleStageFixture {
+        start_bundle_stage_with(BamConnectionState::Disconnected, false)
+    }
+
+    fn start_bundle_stage_with(
+        bam_state: BamConnectionState,
+        yuca_mode: bool,
+    ) -> BundleStageFixture {
         agave_logger::setup();
         let TestFixture {
             genesis_config_info,
@@ -1431,6 +1463,7 @@ mod tests {
 
         let (verified_bundle_sender, verified_bundle_receiver) = bounded(1024);
         let (replay_vote_sender, _replay_vote_receiver) = unbounded();
+        let bam_enabled = Arc::new(AtomicU8::new(bam_state as u8));
         let bundle_stage = BundleStage::new(
             &cluster_info,
             bank_forks,
@@ -1456,7 +1489,8 @@ mod tests {
                 block_builder: genesis_config_info.validator_pubkey,
                 block_builder_commission: 10,
             })),
-            Arc::new(AtomicU8::new(BamConnectionState::Disconnected as u8)),
+            bam_enabled.clone(),
+            yuca_mode,
             Some(Arc::new(PrioritizationFeeCache::new(0u64))),
             HashSet::default(),
         );
@@ -1469,6 +1503,7 @@ mod tests {
             record_receiver,
             bundle_sender: verified_bundle_sender,
             bundle_stage,
+            bam_enabled,
             _poh_recorder: poh_recorder,
             _ledger_path: ledger_path,
         }
@@ -1786,5 +1821,137 @@ mod tests {
         fixture.exit.store(true, Ordering::Relaxed);
         fixture.bundle_stage.join().unwrap();
         drop(fixture.bundle_sender);
+    }
+
+    /// A bundle stage on the leader's bank, in Yuca or BAM mode, with the builder owning the
+    /// block (`bam_enabled` connected) from the start.
+    struct OwnedBlockStage(BundleStageFixture);
+
+    impl OwnedBlockStage {
+        fn start(yuca_mode: bool) -> Self {
+            Self(start_bundle_stage_with(
+                BamConnectionState::Connected,
+                yuca_mode,
+            ))
+        }
+
+        /// A transfer from the mint to a new account, and that account.
+        fn transfer(&self) -> (solana_transaction::Transaction, Pubkey) {
+            let to = Pubkey::new_unique();
+            let tx = transfer(
+                &self.0.genesis_config_info.mint_keypair,
+                &to,
+                self.0.rent_exempt_minimum * 10,
+                self.0.bank.last_blockhash(),
+            );
+            (tx, to)
+        }
+
+        /// Sends a bundle and waits until the stage has taken it in.
+        fn send(&self, txs: &[&solana_transaction::Transaction]) {
+            let packets = txs
+                .iter()
+                .map(|tx| BytesPacket::from_data(*tx).unwrap())
+                .collect::<Vec<_>>();
+            self.0
+                .bundle_sender
+                .send(VerifiedPacketBundle::new(PacketBatch::from(packets)))
+                .unwrap();
+            let start = Instant::now();
+            while !self.0.bundle_sender.is_empty() {
+                assert!(start.elapsed() < Duration::from_secs(2));
+                thread::sleep(Duration::from_millis(1));
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+
+        /// Waits up to `timeout` for `account` to be funded.
+        fn funded(&self, account: &Pubkey, timeout: Duration) -> bool {
+            let start = Instant::now();
+            while start.elapsed() < timeout {
+                while recv_recorded_transaction_count(&self.0.record_receiver).is_some() {}
+                if self.0.bank.get_balance(account) > 0 {
+                    return true;
+                }
+            }
+            false
+        }
+
+        /// Hands the block back, and waits out the loop iteration that may have started with
+        /// the builder owning it: under BAM it drops what it receives.
+        fn hand_back(&self) {
+            self.0
+                .bam_enabled
+                .store(BamConnectionState::Disconnected as u8, Ordering::Release);
+            thread::sleep(Duration::from_millis(50));
+        }
+
+        fn stop(self) {
+            self.0.exit.store(true, Ordering::Relaxed);
+            self.0.bundle_stage.join().unwrap();
+        }
+    }
+
+    /// The loop waits for bundles unless it has some to process: kept ones, while the builder
+    /// owns the block, are not, and do not make it spin.
+    #[test]
+    fn test_recv_timeout_waits_while_block_engine_processing_is_off() {
+        assert_eq!(BundleStage::recv_timeout(true, 1), Duration::ZERO);
+        assert_eq!(
+            BundleStage::recv_timeout(true, 0),
+            Duration::from_millis(10)
+        );
+        assert_eq!(
+            BundleStage::recv_timeout(false, 1),
+            Duration::from_millis(10)
+        );
+    }
+
+    /// While the builder owns the block, a Block Engine bundle never runs. Yuca keeps it and
+    /// runs it once the block is handed back; BAM drops it.
+    #[test]
+    fn test_yuca_keeps_block_engine_bundles_until_hand_back() {
+        for yuca_mode in [true, false] {
+            let stage = OwnedBlockStage::start(yuca_mode);
+            let (kept, kept_to) = stage.transfer();
+            stage.send(&[&kept]);
+            assert!(!stage.funded(&kept_to, Duration::from_millis(300)));
+
+            stage.hand_back();
+            let (later, later_to) = stage.transfer();
+            stage.send(&[&later]);
+            assert!(
+                stage.funded(&later_to, Duration::from_secs(5)),
+                "yuca_mode {yuca_mode}"
+            );
+            assert_eq!(
+                stage.0.bank.get_balance(&kept_to) > 0,
+                yuca_mode,
+                "yuca_mode {yuca_mode}"
+            );
+            stage.stop();
+        }
+    }
+
+    /// A kept bundle with a transaction the builder already landed fails whole after the hand
+    /// back, never runs twice, while the kept bundle behind it runs.
+    #[test]
+    fn test_yuca_kept_bundle_already_landed_fails_whole() {
+        let stage = OwnedBlockStage::start(true);
+        let (first, first_to) = stage.transfer();
+        let (landed, landed_to) = stage.transfer();
+        stage.send(&[&first, &landed]);
+        let (behind, behind_to) = stage.transfer();
+        stage.send(&[&behind]);
+
+        // The builder lands it in the leader's bank.
+        stage.0.bank.process_transaction(&landed).unwrap();
+        let landed_balance = stage.0.bank.get_balance(&landed_to);
+
+        stage.hand_back();
+        assert!(stage.funded(&behind_to, Duration::from_secs(5)));
+        assert_eq!(stage.0.bank.get_balance(&first_to), 0);
+        assert_eq!(stage.0.bank.get_balance(&landed_to), landed_balance);
+        stage.stop();
     }
 }

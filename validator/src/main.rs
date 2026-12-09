@@ -139,6 +139,10 @@ pub fn main() {
         ("set-bam-config", Some(subcommand_matches)) => {
             commands::bam::execute(subcommand_matches, &ledger_path)
         }
+        ("set-yuca-config", Some(subcommand_matches)) => {
+            commands::yuca::set_execute(subcommand_matches, &ledger_path)
+        }
+        ("get-yuca-config", Some(_)) => commands::yuca::get_execute(&ledger_path),
         ("set-shred-receiver-address", Some(subcommand_matches)) => {
             commands::shred::set_shred_receiver_execute(subcommand_matches, &ledger_path)
         }

@@ -2,7 +2,7 @@ use {
     crate::{
         bootstrap::RpcBootstrapConfig,
         cli::{DefaultArgs, hash_validator, port_range_validator, port_validator},
-        commands::{FromClapArgMatches, Result, bam, jito_args},
+        commands::{FromClapArgMatches, Result, bam, jito_args, yuca},
     },
     clap::{App, Arg, ArgMatches, values_t},
     solana_clap_utils::{
@@ -821,6 +821,8 @@ pub fn add_args<'a>(app: App<'a, 'a>, default_args: &'a DefaultArgs) -> App<'a, 
             .help(DefaultSchedulerPool::cli_message()),
     )
     .arg(bam::argument())
+    .arg(yuca::argument())
+    .arg(yuca::bundle_streams_argument())
     .arg(jito_args::block_engine_url())
     .arg(jito_args::relayer_url())
     .arg(jito_args::relayer_expected_heartbeat_interval_ms(

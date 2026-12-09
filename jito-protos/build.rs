@@ -34,13 +34,25 @@ fn main() -> Result<(), std::io::Error> {
         protos.push(proto);
     }
 
+    let proto_base_path_yuca = std::path::PathBuf::from("yuca-protos");
+    let proto_files = ["yuca_api.proto", "yuca_types.proto"];
+    for proto_file in &proto_files {
+        let proto = proto_base_path_yuca.join(proto_file);
+        println!("cargo:rerun-if-changed={}", proto.display());
+        protos.push(proto);
+    }
+
     configure()
         .bytes(".packet.Packet.data")
         .bytes(".bam_types.Packet.data")
         .bytes(".bam_types.MultipleAtomicTxnBatch.mss_padding")
+        .bytes(".yuca_types.Packet.data")
         .build_client(true)
         .build_server(true)
         .server_mod_attribute(".", "#[allow(clippy::default_trait_access)]")
         .server_mod_attribute(".", "#[allow(clippy::mixed_attributes_style)]")
-        .compile_protos(&protos, &[proto_base_path, proto_base_path_jds])
+        .compile_protos(
+            &protos,
+            &[proto_base_path, proto_base_path_jds, proto_base_path_yuca],
+        )
 }

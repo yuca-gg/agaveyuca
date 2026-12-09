@@ -16,6 +16,7 @@ use {
             call_with_timeout,
         },
         tonic_endpoint,
+        yuca_hooks::{self, YucaBundleSender},
     },
     ahash::HashMapExt,
     arc_swap::ArcSwap,
@@ -62,6 +63,7 @@ struct BlockEngineStageStats {
     num_packets: u64,
     num_empty_packets: u64,
     num_empty_bundles: u64,
+    num_yuca_tee_dropped: u64,
 }
 
 impl Drop for BlockEngineStageStats {
@@ -73,7 +75,8 @@ impl Drop for BlockEngineStageStats {
             ("num_empty_bundles", self.num_empty_bundles, i64),
             ("num_bundle_packets", self.num_bundle_packets, i64),
             ("num_packets", self.num_packets, i64),
-            ("num_empty_packets", self.num_empty_packets, i64)
+            ("num_empty_packets", self.num_empty_packets, i64),
+            ("num_yuca_tee_dropped", self.num_yuca_tee_dropped, i64)
         );
     }
 }
@@ -116,10 +119,13 @@ enum ProbeError {
 }
 
 impl BlockEngineStage {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         block_engine_config: Arc<ArcSwap<BlockEngineConfig>>,
         // Channel that bundles get piped through.
         bundle_tx: Sender<Vec<PacketBundle>>,
+        // Copy of each bundle for the Yuca connection, in Yuca mode.
+        yuca_bundle_tee: Option<YucaBundleSender>,
         // The keypair stored here is used to sign auth challenges.
         cluster_info: Arc<ClusterInfo>,
         // Channel that non-trusted packets get piped through.
@@ -148,6 +154,7 @@ impl BlockEngineStage {
                     block_engine_config,
                     cluster_info,
                     bundle_tx,
+                    yuca_bundle_tee,
                     packet_tx,
                     banking_packet_sender,
                     exit,
@@ -170,6 +177,7 @@ impl BlockEngineStage {
         block_engine_config: Arc<ArcSwap<BlockEngineConfig>>,
         cluster_info: Arc<ClusterInfo>,
         bundle_tx: Sender<Vec<PacketBundle>>,
+        yuca_bundle_tee: Option<YucaBundleSender>,
         packet_tx: agave_wake_channel::Sender<PacketBatch>,
         banking_packet_sender: BankingPacketSender,
         exit: Arc<AtomicBool>,
@@ -191,6 +199,7 @@ impl BlockEngineStage {
                 &block_engine_config,
                 &cluster_info,
                 &bundle_tx,
+                yuca_bundle_tee.as_ref(),
                 &packet_tx,
                 &banking_packet_sender,
                 &exit,
@@ -226,6 +235,7 @@ impl BlockEngineStage {
         block_engine_config: &Arc<ArcSwap<BlockEngineConfig>>,
         cluster_info: &Arc<ClusterInfo>,
         bundle_tx: &Sender<Vec<PacketBundle>>,
+        yuca_bundle_tee: Option<&YucaBundleSender>,
         packet_tx: &agave_wake_channel::Sender<PacketBatch>,
         banking_packet_sender: &BankingPacketSender,
         exit: &Arc<AtomicBool>,
@@ -252,6 +262,7 @@ impl BlockEngineStage {
                 block_engine_config,
                 cluster_info,
                 bundle_tx,
+                yuca_bundle_tee,
                 packet_tx,
                 banking_packet_sender,
                 exit,
@@ -289,6 +300,7 @@ impl BlockEngineStage {
             block_engine_config,
             cluster_info,
             bundle_tx,
+            yuca_bundle_tee,
             packet_tx,
             banking_packet_sender,
             exit,
@@ -316,6 +328,7 @@ impl BlockEngineStage {
         global_block_engine_config: &Arc<ArcSwap<BlockEngineConfig>>,
         cluster_info: &Arc<ClusterInfo>,
         bundle_tx: &Sender<Vec<PacketBundle>>,
+        yuca_bundle_tee: Option<&YucaBundleSender>,
         packet_tx: &agave_wake_channel::Sender<PacketBatch>,
         banking_packet_sender: &BankingPacketSender,
         exit: &Arc<AtomicBool>,
@@ -363,6 +376,7 @@ impl BlockEngineStage {
                 global_block_engine_config,
                 cluster_info,
                 bundle_tx,
+                yuca_bundle_tee,
                 packet_tx,
                 banking_packet_sender,
                 exit,
@@ -444,6 +458,7 @@ impl BlockEngineStage {
         global_block_engine_config: &Arc<ArcSwap<BlockEngineConfig>>,
         cluster_info: &Arc<ClusterInfo>,
         bundle_tx: &Sender<Vec<PacketBundle>>,
+        yuca_bundle_tee: Option<&YucaBundleSender>,
         packet_tx: &agave_wake_channel::Sender<PacketBatch>,
         banking_packet_sender: &BankingPacketSender,
         exit: &Arc<AtomicBool>,
@@ -479,6 +494,7 @@ impl BlockEngineStage {
 
         Self::start_consuming_block_engine_bundles_and_packets(
             bundle_tx,
+            yuca_bundle_tee,
             block_engine_client,
             packet_tx,
             local_block_engine_config,
@@ -683,6 +699,7 @@ impl BlockEngineStage {
     #[allow(clippy::too_many_arguments)]
     async fn start_consuming_block_engine_bundles_and_packets(
         bundle_tx: &Sender<Vec<PacketBundle>>,
+        yuca_bundle_tee: Option<&YucaBundleSender>,
         mut client: BlockEngineValidatorClient<InterceptedService<Channel, AuthInterceptor>>,
         packet_tx: &agave_wake_channel::Sender<PacketBatch>,
         local_config: &BlockEngineConfig, // local copy of config with current connections
@@ -732,6 +749,7 @@ impl BlockEngineStage {
             client,
             (subscribe_bundles_stream, subscribe_packets_stream),
             bundle_tx,
+            yuca_bundle_tee,
             packet_tx,
             local_config,
             global_config,
@@ -754,6 +772,7 @@ impl BlockEngineStage {
             Streaming<block_engine::SubscribePacketsResponse>,
         ),
         bundle_tx: &Sender<Vec<PacketBundle>>,
+        yuca_bundle_tee: Option<&YucaBundleSender>,
         packet_tx: &agave_wake_channel::Sender<PacketBatch>,
         local_config: &BlockEngineConfig, // local copy of config with current connections
         global_config: &Arc<ArcSwap<BlockEngineConfig>>, // guarded reference for detecting run-time updates
@@ -792,7 +811,12 @@ impl BlockEngineStage {
                     let resp = maybe_bundles
                         .map_err(ProxyError::from)?
                         .ok_or(ProxyError::GrpcStreamDisconnected)?;
-                    Self::handle_block_engine_bundles(resp, bundle_tx, &mut block_engine_stats)?;
+                    Self::handle_block_engine_bundles(
+                        resp,
+                        bundle_tx,
+                        yuca_bundle_tee,
+                        &mut block_engine_stats,
+                    )?;
                 }
                 _ = metrics_and_auth_tick.tick() => {
                     block_engine_stats = BlockEngineStageStats::default();
@@ -839,6 +863,7 @@ impl BlockEngineStage {
     fn handle_block_engine_bundles(
         bundles_response: block_engine::SubscribeBundlesResponse,
         bundle_sender: &Sender<Vec<PacketBundle>>,
+        yuca_bundle_tee: Option<&YucaBundleSender>,
         block_engine_stats: &mut BlockEngineStageStats,
     ) -> crate::proxy::Result<()> {
         let mut bundle_packets = 0u64;
@@ -867,6 +892,9 @@ impl BlockEngineStage {
         block_engine_stats
             .num_bundle_packets
             .add_assign(bundle_packets);
+        block_engine_stats
+            .num_yuca_tee_dropped
+            .add_assign(yuca_hooks::tee_bundles(yuca_bundle_tee, &bundles));
 
         // NOTE: bundles are sanitized in bundle_sanitizer module
         bundle_sender
@@ -996,15 +1024,35 @@ impl BlockEngineStage {
         if bam_enabled.load(Ordering::Acquire) > BamConnectionState::Connecting as u8 {
             return Err(ProxyError::BamEnabled);
         }
-        let new_fee_info = Arc::new(BlockBuilderFeeInfo {
+        // Yuca: the same value keeps its Arc.
+        let new_fee_info = Self::next_block_builder_fee_info(
+            &current,
             block_builder,
-            block_builder_commission: block_builder_info.commission,
-        });
+            block_builder_info.commission,
+        );
         if !Self::try_publish_block_builder_fee_info(block_builder_fee_info, &current, new_fee_info)
         {
             return Err(ProxyError::BamEnabled);
         }
         Ok(())
+    }
+
+    /// `current` itself if unchanged: the BAM scheduler tells a new fee info by its pointer, and
+    /// for one it lets its work in flight drain and cranks the tip programs again.
+    fn next_block_builder_fee_info(
+        current: &Arc<BlockBuilderFeeInfo>,
+        block_builder: Pubkey,
+        block_builder_commission: u64,
+    ) -> Arc<BlockBuilderFeeInfo> {
+        if current.block_builder == block_builder
+            && current.block_builder_commission == block_builder_commission
+        {
+            return Arc::clone(current);
+        }
+        Arc::new(BlockBuilderFeeInfo {
+            block_builder,
+            block_builder_commission,
+        })
     }
 
     fn try_publish_block_builder_fee_info(
@@ -1021,7 +1069,7 @@ impl BlockEngineStage {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use {super::*, solana_signer::Signer};
 
     fn config(block_engine_url: &str) -> BlockEngineConfig {
         BlockEngineConfig {
@@ -1099,6 +1147,75 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    /// Connects to a closed port with BAM connected: under BAM the stage yields without trying,
+    /// under Yuca it tries (and fails) as it would without BAM.
+    async fn connect_with_bam_connected(yuca_mode: bool) -> crate::proxy::Result<()> {
+        let local_config = BlockEngineConfig {
+            block_engine_url: "http://127.0.0.1:1".to_string(),
+            disable_block_engine_autoconfig: true,
+            trust_packets: false,
+        };
+        let block_engine_config = Arc::new(ArcSwap::from_pointee(local_config.clone()));
+        let keypair = Arc::new(solana_keypair::Keypair::new());
+        let cluster_info = Arc::new(ClusterInfo::new(
+            solana_gossip::contact_info::ContactInfo::new_localhost(
+                &keypair.pubkey(),
+                solana_time_utils::timestamp(),
+            ),
+            keypair,
+            solana_net_utils::SocketAddrSpace::Unspecified,
+        ));
+        let (bundle_tx, _bundle_rx) = crossbeam_channel::unbounded();
+        let (packet_tx, _packet_rx) = agave_wake_channel::unbounded();
+        let (banking_packet_sender, _banking_packet_rx) =
+            crate::banking_channels::channel_for_test();
+        let bam_enabled = Arc::new(AtomicU8::new(BamConnectionState::Connected as u8));
+        BlockEngineStage::connect_auth_and_stream_maybe_autoconfig(
+            &block_engine_config,
+            &cluster_info,
+            &bundle_tx,
+            None,
+            &packet_tx,
+            &banking_packet_sender,
+            &Arc::new(AtomicBool::new(false)),
+            &Arc::new(ArcSwap::from_pointee(BlockBuilderFeeInfo::default())),
+            &Arc::new(ArcSwap::from_pointee(None)),
+            &local_config,
+            &yuca_hooks::block_engine_bam_state(yuca_mode, &bam_enabled),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn block_engine_stays_connected_in_yuca_mode() {
+        assert!(connect_with_bam_connected(false).await.is_ok());
+        assert!(matches!(
+            connect_with_bam_connected(true).await,
+            Err(ProxyError::BlockEngineConnectionError(_))
+        ));
+    }
+
+    #[test]
+    fn unchanged_block_builder_fee_info_keeps_its_arc() {
+        let block_builder = Pubkey::new_unique();
+        let fee_info = ArcSwap::from_pointee(BlockBuilderFeeInfo {
+            block_builder,
+            block_builder_commission: 5,
+        });
+        let current = fee_info.load_full();
+        let same = BlockEngineStage::next_block_builder_fee_info(&current, block_builder, 5);
+        assert!(BlockEngineStage::try_publish_block_builder_fee_info(
+            &fee_info, &current, same
+        ));
+        assert!(Arc::ptr_eq(&fee_info.load(), &current));
+
+        let changed = BlockEngineStage::next_block_builder_fee_info(&current, block_builder, 6);
+        assert!(BlockEngineStage::try_publish_block_builder_fee_info(
+            &fee_info, &current, changed
+        ));
+        assert_eq!(fee_info.load().block_builder_commission, 6);
     }
 
     #[test]

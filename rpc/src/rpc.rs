@@ -5951,7 +5951,7 @@ pub mod tests {
             "pubsub": "127.0.0.1:8900",
             "version": format!("{version}"),
             "featureSet": version.feature_set(),
-            "clientId": "JitoLabs",
+            "clientId": "AgaveYuca",
         }, {
             "pubkey": rpc.leader_pubkey().to_string(),
             "gossip": "127.0.0.1:1235",
@@ -5966,7 +5966,7 @@ pub mod tests {
             "pubsub": "127.0.0.1:8900",
             "version": format!("{version}"),
             "featureSet": version.feature_set(),
-            "clientId": "JitoLabs",
+            "clientId": "AgaveYuca",
         }]));
         assert_eq!(result, expected);
     }

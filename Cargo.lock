@@ -8180,6 +8180,7 @@ dependencies = [
  "num_cpus",
  "num_enum",
  "prio-graph",
+ "prost 0.14.4",
  "qualifier_attr",
  "rand 0.9.4",
  "rand_chacha 0.9.0",
