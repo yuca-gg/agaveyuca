@@ -61,10 +61,11 @@ Add the client's flags to the command line you run jito-solana with
 today. The builder:
 
 ```bash
---yuca-builders <builder address>:18200
+--yuca-builders 104.204.141.147:18200
 ```
 
-The builder address is published here once the builder is open.
+That is the builder in Frankfurt. The builder accepts a connection only
+from your validator's IPv4 gossip address.
 
 | Flag | Default | What it does |
 | --- | --- | --- |

@@ -12,7 +12,7 @@ Check both on the validator's host:
 
 ```bash
 solana gossip | grep <identity pubkey>   # the address gossip shows for your identity
-ip route get <builder IP>                # src: the address the client connects from
+ip route get 104.204.141.147            # src: the address the client connects from
 ```
 
 Behind NAT, the builder sees your public address, which `ip route` does
@@ -30,11 +30,9 @@ go back to.
 Add these two flags to the command line you run jito-solana with today:
 
 ```bash
---yuca-builders <builder address>:18200
+--yuca-builders 104.204.141.147:18200
 --yuca-bundle-streams 1
 ```
-
-`<builder address>` is the address in [Flags](README.md#flags).
 
 Keep your Block Engine and tip flags: the client needs them. Remove
 `--bam-url` and `--enable-scheduler-bindings` if you have them: the
