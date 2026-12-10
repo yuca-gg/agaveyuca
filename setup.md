@@ -3,20 +3,20 @@
 Follow these steps in order. [`README.md`](README.md) is the reference
 for each piece.
 
-## 1. Send the team your identities and IPs
+## 1. Check that your validator can connect
 
-Send the team:
+There is nothing to sign up for: the builder admits your validator by
+itself. Its firewall accepts the client only from the IPv4 address your
+validator advertises in gossip ([Requirements](README.md#requirements)).
+Check both on the validator's host:
 
-- your validator identity pubkey;
-- the unstaked identity pubkey the machine switches to when it hands the
-  validator identity off (and each hot spare's own, if a spare runs the
-  client);
-- the public IPv4 address of every machine that will run the client.
+```bash
+solana gossip | grep <identity pubkey>   # the address gossip shows for your identity
+ip route get <builder IP>                # src: the address the client connects from
+```
 
-Then wait for the go-ahead, which comes with the builders' addresses.
-Until then the sessions fail with
-`auth_fail` (identity not listed) or never get past `connecting` (IP not
-listed).
+Behind NAT, the builder sees your public address, which `ip route` does
+not show. It must be the gossip address too.
 
 ## 2. Download the binary
 
@@ -30,9 +30,11 @@ go back to.
 Add these two flags to the command line you run jito-solana with today:
 
 ```bash
---yuca-builders <primary builder>:18200,<secondary builder>:18200
+--yuca-builders <builder address>:18200
 --yuca-bundle-streams 1
 ```
+
+`<builder address>` is the address in [Flags](README.md#flags).
 
 Keep your Block Engine and tip flags: the client needs them. Remove
 `--bam-url` and `--enable-scheduler-bindings` if you have them: the
@@ -40,14 +42,17 @@ validator refuses to start with either.
 
 ## 4. Open the network
 
-Open outbound TCP 18200 to both builders, and outbound UDP to the
+Open outbound TCP 18200 to the builder, and outbound UDP to the
 builder's shred receivers. Nothing new inbound.
 
 ## 5. Restart the validator
 
 Run this identity on one machine only. If a spare already runs with it,
 move the spare to its own identity first
-([Hot spare](README.md#hot-spare)).
+([Hot spare](README.md#hot-spare)). If you plan a hot spare, point
+`--identity` at a link before this restart, as
+[Hot spare](README.md#hot-spare) describes, so a later restart comes
+back with the identity the machine runs.
 
 Restart with the new binary and flags, outside your leader slots:
 
@@ -55,12 +60,13 @@ Restart with the new binary and flags, outside your leader slots:
 agave-validator --ledger /path/to/ledger exit
 ```
 
-It waits for a restart window (no leader slot in the next 10 minutes by
-default), the validator exits, and your service manager starts it again.
-If boot stops, the log says why
+It waits for a restart window (by default no leader slot in the next
+1500 slots, 10 minutes at 400 ms slots, and at most 5% of stake
+delinquent), the validator exits, and your service manager starts it
+again. If boot stops, the log says why
 ([Troubleshooting](README.md#troubleshooting)).
 
-## 6. Check the sessions
+## 6. Check the session
 
 As the user that runs the validator:
 
@@ -68,6 +74,6 @@ As the user that runs the validator:
 agave-validator --ledger /path/to/ledger get-yuca-config
 ```
 
-Both `state0` and `state1` should be `healthy`, `active=0` and `tpu` the
-builder's. The full output and the log lines to expect are in
+`state0` should be `healthy`, `active=0` and `tpu` the builder's. The
+full output and the log lines to expect are in
 [Check it](README.md#check-it).
