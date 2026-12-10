@@ -1,18 +1,35 @@
 # Releases
 
-AgaveYuca has no release yet. The client is on jito-solana
-`v4.5.0-jito`, on branch `v4.5.0-jito+agaveyuca`. Until its first
-release, `v4.5.0-jito+agaveyuca.1`, build `agave-validator` from the
-branch.
+Download the current release, `v4.5.0-jito+agaveyuca.1`, from its page:
+[releases/v4.5.0-jito+agaveyuca.1](https://github.com/yuca-gg/agaveyuca/releases/tag/v4.5.0-jito%2Bagaveyuca.1).
+Releases are tagged `<jito-solana tag>+agaveyuca.<N>`: the jito-solana
+release the client is built on, then the client's release on it.
 
-## Build from the branch
+Each release carries one binary, `agave-validator-linux-amd64`, built
+for x86-64-v2 and glibc 2.38 or newer (Ubuntu 24.04 or newer; check with
+`ldd --version`), and its checksums file:
+
+```bash
+BASE=https://github.com/yuca-gg/agaveyuca/releases/download/v4.5.0-jito%2Bagaveyuca.1
+curl -fLO "$BASE/agave-validator-linux-amd64"
+curl -fLO "$BASE/agaveyuca_4.5.0-jito%2Bagaveyuca.1_checksums.txt"
+sha256sum -c --ignore-missing agaveyuca_*_checksums.txt
+chmod +x agave-validator-linux-amd64
+./agave-validator-linux-amd64 --version
+```
+
+`sha256sum` must print `OK`, and `--version` ends with
+`client:AgaveYuca)`. The release has `agave-validator` only: keep the
+other jito-solana tools you have.
+
+## Build from the tag
 
 You need what jito-solana needs to build: rustup and the packages the
 branch's `README.md` lists in its first steps. `./cargo` runs cargo with
 the Rust version the branch pins.
 
 ```bash
-git clone --recurse-submodules --branch 'v4.5.0-jito+agaveyuca' \
+git clone --recurse-submodules --branch 'v4.5.0-jito+agaveyuca.1' \
     https://github.com/yuca-gg/agaveyuca
 cd agaveyuca
 CARGO_PROFILE_RELEASE_LTO=fat CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 \
@@ -20,14 +37,4 @@ CARGO_PROFILE_RELEASE_LTO=fat CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 \
 target/release/agave-validator --version
 ```
 
-`--version` ends with `client:AgaveYuca`. The build is the one a release
-will make: fat LTO, for x86-64-v2, Agave's minimum. It builds
-`agave-validator` only: keep the other jito-solana tools you have.
-
-## When there is a release
-
-Releases will be tagged `<jito-solana tag>+agaveyuca.<N>`, on this
-repository's
-[Releases](https://github.com/yuca-gg/agaveyuca/releases) page. Each will
-carry one binary, `agave-validator-linux-amd64` (x86-64-v2, glibc 2.38
-or newer), and its checksums file, `agaveyuca_<version>_checksums.txt`.
+This is the build the release makes: fat LTO, for x86-64-v2.

@@ -11,16 +11,16 @@ secondary, authenticated with its identity key. While a builder is
 active, gossip advertises the builder's TPU as yours, and the bundles
 from your Block Engine are forwarded to it.
 
-The client is on jito-solana `v4.5.0-jito`, on branch
-`v4.5.0-jito+agaveyuca` of this repository: jito-solana's tag plus one
-commit. It has no release yet, so there is no binary to download: you
-build it from the branch ([`releases.md`](releases.md)). The build
+The current release, `v4.5.0-jito+agaveyuca.1`, is jito-solana
+`v4.5.0-jito` with the client, on branch `v4.5.0-jito+agaveyuca` of this
+repository: jito-solana's tag plus one commit. Download its binary, or
+build it from the tag ([`releases.md`](releases.md)). The build
 announces gossip client id 18, `AgaveYuca`, with the client on or off.
 That branch has the client's own reference and its changelog, in
 `YUCA.md`.
 
 - [`setup.md`](setup.md): first boot, step by step
-- [`releases.md`](releases.md): build the binary
+- [`releases.md`](releases.md): download and verify the binary, or build it
 
 Running Firedancer? See [FireYuca](https://github.com/yuca-gg/fireyuca).
 

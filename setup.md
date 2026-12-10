@@ -18,11 +18,11 @@ Until then the sessions fail with
 `auth_fail` (identity not listed) or never get past `connecting` (IP not
 listed).
 
-## 2. Build the binary
+## 2. Download the binary
 
-There is no release yet. Build `agave-validator` from the branch, as in
-[`releases.md`](releases.md). Install it where your start script takes
-`agave-validator` from, and keep the jito-solana binary you run now to
+Download the current release and check its checksum, as in
+[`releases.md`](releases.md). Install it as `agave-validator` where your start script takes
+it from, and keep the jito-solana binary you run now to
 go back to.
 
 ## 3. Add the client's flags
