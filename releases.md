@@ -2,7 +2,9 @@
 
 Download the current release, `v4.5.1-jito+agaveyuca.1`, from its page:
 [releases/v4.5.1-jito+agaveyuca.1](https://github.com/yuca-gg/agaveyuca/releases/tag/v4.5.1-jito%2Bagaveyuca.1).
-Releases are tagged `<jito-solana tag>+agaveyuca.<N>`: the jito-solana
+It was rebuilt on 2026-12-17 under the same tag: a binary downloaded
+before that date is the first build, and its checksum no longer matches.
+Download it again. Releases are tagged `<jito-solana tag>+agaveyuca.<N>`: the jito-solana
 release the client is built on, then the client's release on it.
 
 Each release carries one binary, `agave-validator-linux-amd64`, built

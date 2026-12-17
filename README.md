@@ -4,12 +4,16 @@ AgaveYuca is jito-solana with the Yuca leader client. This is how to
 run it. In your leader slots a Yuca builder builds the block, and your
 validator executes and shreds it. When the builder is not active (its
 session dropped, or it sent no heartbeat for 6 s), your validator goes
-back to its own block production at once.
+back to its own block production at once. When the builder sends nothing
+for one of your leader slots 40 ms after the slot opens, your validator
+builds that slot and the rest of the leader window itself.
 
 Your validator keeps a session with the builder, authenticated with its
 identity key. While the builder is active, gossip advertises the
 builder's TPU as yours, and the bundles from your Block Engine are
-forwarded to it.
+forwarded to it. Through your leader windows, the transactions your
+validator receives on its own (from the Block Engine outside bundles,
+and on its own TPU), up to 4096 bytes, go to the builder too.
 
 The current release, `v4.5.1-jito+agaveyuca.1`, is jito-solana
 `v4.5.1-jito` with the client, on branch `v4.5.1-jito+agaveyuca` of this
@@ -70,7 +74,7 @@ from your validator's IPv4 gossip address.
 | Flag | Default | What it does |
 | --- | --- | --- |
 | `--yuca-builders HOST:PORT` | Not set: the client does not run | Runs the client against the builder. Plaintext gRPC, so no `http://` or `https://`. A name is resolved to IPv4 once, at boot |
-| `--yuca-bundle-streams 1..4` | `1` | Streams the builder session opens for the forwarded Block Engine bundles. Needs `--yuca-builders` |
+| `--yuca-bundle-streams 1..4` | `4` | Streams the builder session opens for the forwarded Block Engine bundles and transactions. Needs `--yuca-builders` |
 
 ## Check it
 
@@ -92,7 +96,7 @@ standby0=false
 active=0
 tpu=<builder TPU ip:port>
 tpu_forwards=<builder TPU forward ip:port>
-bundle_streams=1
+bundle_streams=4
 ```
 
 | Field | Meaning |
@@ -199,9 +203,9 @@ agave-validator --ledger /path/to/ledger set-yuca-config --enable
 ```
 
 The change lasts until the next restart, which reads `--yuca-builders`
-again. To turn the client off for good, remove `--yuca-builders` and
-`--yuca-bundle-streams` from the start script and restart outside your
-leader slots. To go back to the jito-solana binary you ran before, put
+again. To turn the client off for good, remove `--yuca-builders` (and
+`--yuca-bundle-streams`, if you set it) from the start script and restart
+outside your leader slots. To go back to the jito-solana binary you ran before, put
 it back the same way.
 
 ## Upgrade

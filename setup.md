@@ -27,11 +27,10 @@ go back to.
 
 ## 3. Add the client's flags
 
-Add these two flags to the command line you run jito-solana with today:
+Add this flag to the command line you run jito-solana with today:
 
 ```bash
 --yuca-builders 104.204.141.147:18200
---yuca-bundle-streams 1
 ```
 
 Keep your Block Engine and tip flags: the client needs them. Remove
