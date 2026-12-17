@@ -11,8 +11,8 @@ identity key. While the builder is active, gossip advertises the
 builder's TPU as yours, and the bundles from your Block Engine are
 forwarded to it.
 
-The current release, `v4.5.0-jito+agaveyuca.1`, is jito-solana
-`v4.5.0-jito` with the client, on branch `v4.5.0-jito+agaveyuca` of this
+The current release, `v4.5.1-jito+agaveyuca.1`, is jito-solana
+`v4.5.1-jito` with the client, on branch `v4.5.1-jito+agaveyuca` of this
 repository: jito-solana's tag plus one commit. Download its binary, or
 build it from the tag ([`releases.md`](releases.md)). The build
 announces gossip client id 18, `AgaveYuca`, with the client on or off.
