@@ -32,6 +32,9 @@ use {
         tip_manager::{TipManager, TipManagerConfig},
         tpu_entry_notifier::TpuEntryNotifier,
         validator::{BlockProductionMethod, GeneratorConfig},
+        yuca_config::YucaControl,
+        yuca_hooks::{self, YUCA_BUNDLE_TEE_CAPACITY, YucaTxnTap},
+        yuca_manager::YucaManager,
     },
     agave_banking_stage_ingress_types::SchedulerPriorityFloor,
     agave_bls_sigverify::pubkeys::VerifiedVotorSlotsMessage,
@@ -132,6 +135,7 @@ pub struct Tpu {
     bundle_stage: BundleStage,
     bundle_sigverify_stage: BundleSigverifyStage,
     bam_manager: Option<BamManager>,
+    yuca_manager: Option<YucaManager>,
 }
 
 impl Tpu {
@@ -190,6 +194,7 @@ impl Tpu {
         tip_manager_config: TipManagerConfig,
         shred_receivers: solana_turbine::ShredReceivers,
         bam_url: Arc<ArcSwap<Option<crate::bam_discovery::BamUrl>>>,
+        yuca: Option<Arc<YucaControl>>,
     ) -> Self {
         let TpuSockets {
             vote: tpu_vote_sockets,
@@ -246,6 +251,11 @@ impl Tpu {
             gossip_vote_sender: _,
             gossip_vote_receiver: _,
         } = banking_channels;
+        // Yuca: what sigverify and the Block Engine stage hand the banking stage is copied to
+        // the Yuca client while a builder owns the block.
+        let (yuca_txn_tap, yuca_txn_receiver) = YucaTxnTap::new();
+        let non_vote_sender =
+            non_vote_sender.with_yuca_tap(yuca.is_some().then(|| yuca_txn_tap.clone()));
 
         // Streamer for Votes:
         let quic_vote_sockets: Vec<QuicSocket> =
@@ -344,16 +354,21 @@ impl Tpu {
         let (unverified_bundle_sender, unverified_bundle_receiver) = bounded(1024);
         let bam_enabled = Arc::new(AtomicU8::new(BamConnectionState::Disconnected as u8));
 
+        // Yuca drives `bam_enabled` in place of BAM, with the Block Engine kept connected.
+        let yuca_mode = yuca.is_some();
+        let (yuca_bundle_tee, yuca_bundle_receiver) = mpsc::channel(YUCA_BUNDLE_TEE_CAPACITY);
+        let yuca_bundle_tee = yuca_mode.then_some(yuca_bundle_tee);
         let block_engine_stage = BlockEngineStage::new(
             block_engine_config,
             unverified_bundle_sender,
+            yuca_bundle_tee,
             cluster_info.clone(),
             sigverify_stage_sender.clone(),
             non_vote_sender.clone(),
             exit.clone(),
             &block_builder_fee_info,
             shred_receivers.shredstream.clone(),
-            bam_enabled.clone(),
+            yuca_hooks::block_engine_bam_state(yuca_mode, &bam_enabled),
         );
         let (verified_bundle_sender, verified_bundle_receiver) = bounded(1024);
         let bundle_sigverify_stage = BundleSigverifyStage::new(
@@ -372,6 +387,7 @@ impl Tpu {
             exit.clone(),
             bam_enabled.clone(),
             bam_tpu_info.clone(),
+            yuca.clone(),
         );
 
         let relayer_stage = RelayerStage::new(
@@ -416,6 +432,9 @@ impl Tpu {
             bam_node_pubkey: Arc::new(ArcSwap::from_pointee(Pubkey::default())),
             bam_tpu_info,
             bam_shred_receiver_addresses: shred_receivers.bam.clone(),
+            yuca_retired: Arc::default(),
+            yuca_results_dropped: Arc::default(),
+            yuca_waits: Arc::default(),
         };
         // Scheduler bindings are immutable for the lifetime of the TPU. Exclude the BAM runtime
         // structurally so changing the shared URL cannot activate BAM in external-scheduler mode.
@@ -451,6 +470,26 @@ impl Tpu {
             bam_dependencies.clone(),
         );
 
+        // In Yuca mode the Yuca client drives the BAM path in place of BamManager.
+        let (yuca_manager, bam_outbound_receiver) = match (yuca, &bam_dependencies) {
+            (Some(control), Some(bam)) => (
+                Some(YucaManager::new(
+                    exit.clone(),
+                    control,
+                    bam,
+                    bam_outbound_receiver,
+                    yuca_bundle_receiver,
+                    yuca_txn_tap,
+                    yuca_txn_receiver,
+                    poh_recorder,
+                    bank_forks.read().unwrap().migration_status(),
+                    alpenglow_slot_clock.clone(),
+                )),
+                None,
+            ),
+            _ => (None, Some(bam_outbound_receiver)),
+        };
+
         #[cfg(unix)]
         if let Some((path, banking_control_sender)) = scheduler_bindings {
             super::scheduler_bindings_server::spawn(&path, banking_control_sender);
@@ -484,20 +523,25 @@ impl Tpu {
             bundle_account_locker,
             &block_builder_fee_info,
             bam_enabled,
+            yuca_mode,
             prioritization_fee_cache.clone(),
             filter_keys.iter().copied().collect::<AHashSet<_>>(),
         );
 
-        let bam_manager = bam_dependencies.map(|bam_dependencies| {
-            BamManager::new(
-                exit.clone(),
-                bam_url,
-                bam_dependencies,
-                bam_outbound_receiver,
-                poh_recorder.clone(),
-                key_notifiers.clone(),
-            )
-        });
+        // BamManager stores `Disconnected` whenever it has no BAM URL, so it must not run beside
+        // the Yuca client, which holds the outbound receiver then.
+        let bam_manager = bam_dependencies.zip(bam_outbound_receiver).map(
+            |(bam_dependencies, bam_outbound_receiver)| {
+                BamManager::new(
+                    exit.clone(),
+                    bam_url,
+                    bam_dependencies,
+                    bam_outbound_receiver,
+                    poh_recorder.clone(),
+                    key_notifiers.clone(),
+                )
+            },
+        );
 
         let (entry_receiver, tpu_entry_notifier) =
             if let Some(entry_notification_sender) = entry_notification_sender {
@@ -555,6 +599,7 @@ impl Tpu {
             bundle_stage,
             bundle_sigverify_stage,
             bam_manager,
+            yuca_manager,
         }
     }
 
@@ -575,6 +620,7 @@ impl Tpu {
             self.block_engine_stage.join(),
             self.fetch_stage_manager.join(),
             self.bam_manager.map_or(Ok(()), BamManager::join),
+            self.yuca_manager.map_or(Ok(()), YucaManager::join),
         ];
         let broadcast_result = self.broadcast_stage.join();
         for result in results {

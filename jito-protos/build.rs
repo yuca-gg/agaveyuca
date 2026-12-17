@@ -19,6 +19,8 @@ fn main() -> Result<(), std::io::Error> {
         "protos/shared.proto",
         "bam-protos/bam_api.proto",
         "bam-protos/bam_types.proto",
+        "yuca-protos/yuca_api.proto",
+        "yuca-protos/yuca_types.proto",
     ];
     for proto in protos {
         println!("cargo:rerun-if-changed={proto}");
@@ -28,7 +30,8 @@ fn main() -> Result<(), std::io::Error> {
         .bytes(".packet.Packet.data")
         .bytes(".bam_types.Packet.data")
         .bytes(".bam_types.MultipleAtomicTxnBatch.mss_padding")
+        .bytes(".yuca_types.Packet.data")
         .server_mod_attribute(".", "#[allow(clippy::default_trait_access)]")
         .server_mod_attribute(".", "#[allow(clippy::mixed_attributes_style)]")
-        .compile_protos(&protos, &["protos", "bam-protos"])
+        .compile_protos(&protos, &["protos", "bam-protos", "yuca-protos"])
 }

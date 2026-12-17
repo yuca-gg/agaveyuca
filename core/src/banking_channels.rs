@@ -1,7 +1,9 @@
 use {
+    crate::yuca_hooks::YucaTxnTap,
     agave_banking_stage_ingress_types::{BankingPacketBatch, BankingPacketReceiver},
     crossbeam_channel::{Receiver, SendError, TrySendError, bounded},
     solana_streamer::{evicting_sender::EvictingSender, streamer::ChannelSend},
+    std::sync::Arc,
 };
 
 /// Capacity of the vote channel between sigverify and the banking-stage.
@@ -52,20 +54,33 @@ pub fn channel_for_test() -> (BankingPacketSender, Receiver<BankingPacketBatch>)
 fn channel(capacity: usize) -> (BankingPacketSender, Receiver<BankingPacketBatch>) {
     let (sender, receiver) = bounded(capacity);
     let sender = EvictingSender::new(sender, receiver.clone());
-    (BankingPacketSender { sender }, receiver)
+    let sender = BankingPacketSender {
+        sender,
+        yuca_tap: None,
+    };
+    (sender, receiver)
 }
 
 /// Sender of banking packet batches, which evicts the oldest batch when the channel is full.
 #[derive(Clone)]
 pub struct BankingPacketSender {
     sender: EvictingSender<BankingPacketBatch>,
+    /// Yuca: copies every batch sent to the Yuca connection.
+    yuca_tap: Option<Arc<YucaTxnTap>>,
 }
 
 impl BankingPacketSender {
+    pub fn with_yuca_tap(self, yuca_tap: Option<Arc<YucaTxnTap>>) -> Self {
+        Self { yuca_tap, ..self }
+    }
+
     /// Send a batch on the channel. This may evict an existing batch to make
     /// room; in that case `Ok(n)` is returned where `n` is the number of
     /// evicted packets. On channel disconnect returns `Err(SendError)`.
     pub fn send(&self, batch: BankingPacketBatch) -> Result<usize, SendError<BankingPacketBatch>> {
+        if let Some(tap) = &self.yuca_tap {
+            tap.tee(&batch);
+        }
         match self.sender.try_send(batch) {
             Ok(()) => Ok(0),
             Err(TrySendError::Full(b)) => Ok(b.len()),

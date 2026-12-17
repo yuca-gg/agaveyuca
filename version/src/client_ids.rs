@@ -16,6 +16,8 @@ pub enum ClientId {
     HarmonicFrankendancer,
     FireBAM,
     Raiku,
+    FireYuca,
+    AgaveYuca,
     // If new variants are added, update From<u16> and TryFrom<ClientId>.
     Unknown(u16),
 }
@@ -37,6 +39,8 @@ impl fmt::Display for ClientId {
             Self::HarmonicFrankendancer => write!(f, "HarmonicFrankendancer"),
             Self::FireBAM => write!(f, "FireBAM"),
             Self::Raiku => write!(f, "Raiku"),
+            Self::FireYuca => write!(f, "FireYuca"),
+            Self::AgaveYuca => write!(f, "AgaveYuca"),
             Self::Unknown(id) => write!(f, "Unknown({id})"),
         }
     }
@@ -59,6 +63,8 @@ impl From<u16> for ClientId {
             11u16 => Self::HarmonicFrankendancer,
             12u16 => Self::FireBAM,
             13u16 => Self::Raiku,
+            17u16 => Self::FireYuca,
+            18u16 => Self::AgaveYuca,
             _ => Self::Unknown(client),
         }
     }
@@ -83,7 +89,11 @@ impl TryFrom<ClientId> for u16 {
             ClientId::HarmonicFrankendancer => Ok(11u16),
             ClientId::FireBAM => Ok(12u16),
             ClientId::Raiku => Ok(13u16),
-            ClientId::Unknown(client @ 0u16..=13u16) => Err(format!("Invalid client: {client}")),
+            ClientId::FireYuca => Ok(17u16),
+            ClientId::AgaveYuca => Ok(18u16),
+            ClientId::Unknown(client @ (0u16..=13u16 | 17u16..=18u16)) => {
+                Err(format!("Invalid client: {client}"))
+            }
             ClientId::Unknown(client) => Ok(client),
         }
     }
@@ -92,7 +102,7 @@ impl TryFrom<ClientId> for u16 {
 impl ClientId {
     pub const fn this_client() -> Self {
         // Other client implementations need to modify this line.
-        Self::JitoLabs
+        Self::AgaveYuca
     }
 }
 
@@ -116,7 +126,9 @@ mod test {
         assert_eq!(ClientId::from(11u16), ClientId::HarmonicFrankendancer);
         assert_eq!(ClientId::from(12u16), ClientId::FireBAM);
         assert_eq!(ClientId::from(13u16), ClientId::Raiku);
-        for client in 14u16..=u16::MAX {
+        assert_eq!(ClientId::from(17u16), ClientId::FireYuca);
+        assert_eq!(ClientId::from(18u16), ClientId::AgaveYuca);
+        for client in (14u16..=16u16).chain(19u16..=u16::MAX) {
             assert_eq!(ClientId::from(client), ClientId::Unknown(client));
         }
         assert_eq!(u16::try_from(ClientId::SolanaLabs), Ok(0u16));
@@ -133,15 +145,23 @@ mod test {
         assert_eq!(u16::try_from(ClientId::HarmonicFrankendancer), Ok(11u16));
         assert_eq!(u16::try_from(ClientId::FireBAM), Ok(12u16));
         assert_eq!(u16::try_from(ClientId::Raiku), Ok(13u16));
+        assert_eq!(u16::try_from(ClientId::FireYuca), Ok(17u16));
+        assert_eq!(u16::try_from(ClientId::AgaveYuca), Ok(18u16));
 
-        for client in 0..=13u16 {
+        for client in (0..=13u16).chain(17u16..=18u16) {
             assert_eq!(
                 u16::try_from(ClientId::Unknown(client)),
                 Err(format!("Invalid client: {client}"))
             );
         }
-        for client in 14u16..=u16::MAX {
+        for client in (14u16..=16u16).chain(19u16..=u16::MAX) {
             assert_eq!(u16::try_from(ClientId::Unknown(client)), Ok(client));
+        }
+        // Every id round-trips through its name.
+        for client in 0u16..=u16::MAX {
+            if let Ok(id) = u16::try_from(ClientId::from(client)) {
+                assert_eq!(id, client);
+            }
         }
     }
 
@@ -167,7 +187,15 @@ mod test {
         );
         assert_eq!(format!("{}", ClientId::FireBAM), "FireBAM");
         assert_eq!(format!("{}", ClientId::Raiku), "Raiku");
+        assert_eq!(format!("{}", ClientId::FireYuca), "FireYuca");
+        assert_eq!(format!("{}", ClientId::AgaveYuca), "AgaveYuca");
         assert_eq!(format!("{}", ClientId::Unknown(0)), "Unknown(0)");
         assert_eq!(format!("{}", ClientId::Unknown(u16::MAX)), "Unknown(65535)");
+    }
+
+    #[test]
+    fn test_this_client_is_yuca_agave() {
+        assert_eq!(ClientId::this_client(), ClientId::AgaveYuca);
+        assert_eq!(u16::try_from(ClientId::this_client()), Ok(18u16));
     }
 }

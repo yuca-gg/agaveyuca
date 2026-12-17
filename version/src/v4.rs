@@ -689,12 +689,29 @@ mod tests {
     }
 
     #[test]
+    fn test_this_build_is_yuca_agave() {
+        assert_eq!(*Version::this_build().client(), ClientId::AgaveYuca);
+        assert_eq!(*Version::default().client(), ClientId::AgaveYuca);
+
+        // On the wire the client is the last field: 18 for AgaveYuca, 17 for FireYuca.
+        for (client, id) in [(ClientId::FireYuca, 17u8), (ClientId::AgaveYuca, 18u8)] {
+            let version = Version::new_from_parts(0, 0, 0, 0, 0, client, Prerelease::Stable);
+            let bytes = wincode::serialize(&version).unwrap();
+            let mut expected = [0u8; 12];
+            expected[11] = id;
+            assert_eq!(bytes, expected);
+            let de_version: Version = wincode::deserialize(&bytes).unwrap();
+            assert_eq!(version, de_version);
+        }
+    }
+
+    #[test]
     fn test_version_as_detailed_string() {
         let version =
             Version::new_from_parts(0, 0, 0, 0, 0, ClientId::this_client(), Prerelease::Stable);
         assert_eq!(
             version.as_detailed_string(),
-            "0.0.0 (src:00000000; feat:00000000, client:JitoLabs)",
+            "0.0.0 (src:00000000; feat:00000000, client:AgaveYuca)",
         );
 
         let version = Version::new_from_parts(
@@ -708,7 +725,7 @@ mod tests {
         );
         assert_eq!(
             version.as_detailed_string(),
-            "0.0.0-rc.0 (src:00000000; feat:00000000, client:JitoLabs)",
+            "0.0.0-rc.0 (src:00000000; feat:00000000, client:AgaveYuca)",
         );
     }
 }

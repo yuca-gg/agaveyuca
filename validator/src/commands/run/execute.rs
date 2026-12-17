@@ -508,6 +508,7 @@ pub fn execute(
     let bam_url = Arc::new(ArcSwap::from_pointee(crate::commands::bam::bam_url(
         matches,
     )?));
+    let yuca = crate::commands::yuca::extract_yuca_builders(matches)?;
 
     // Defaults are set in cli definition, safe to use unwrap() here
     let expected_heartbeat_interval_ms =
@@ -666,6 +667,7 @@ pub fn execute(
         shred_retransmit_receiver_addresses,
         tip_manager_config,
         bam_url,
+        yuca,
         disable_multicast_shred_check: matches.is_present("disable_multicast_shred_check"),
     };
 
@@ -735,6 +737,7 @@ pub fn execute(
             rpc_to_plugin_manager_sender,
             enable_scheduler_bindings: validator_config.enable_scheduler_bindings,
             bam_url: validator_config.bam_url.clone(),
+            yuca: validator_config.yuca.clone(),
         },
     );
 

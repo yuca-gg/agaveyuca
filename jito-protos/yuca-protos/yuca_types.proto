@@ -1,0 +1,329 @@
+syntax = "proto3";
+
+package yuca_types;
+
+// The message the Validator sends to the builder to prove its identity
+// based on a challenge sent by the builder
+message AuthProof {
+  string challenge_to_sign = 1;
+  string validator_pubkey = 2;
+  string signature = 3;
+  // Set by a leader client that keeps a batch for a later slot of its own pending, through the
+  // end of the slots before it, and schedules it only in that slot: the builder may then send a
+  // later slot's batches before that slot's LeaderState. Unset, the client may run a batch in
+  // any of its slots up to max_schedule_slot.
+  bool holds_later_slot_batches = 4;
+  // What this client can send beyond the base protocol, one bit each:
+  //   0x1 FORWARD_TXNS  ForwardedTransactions on the session's ForwardBundles streams
+  //   0x2 SLOT_REPORT   ClientSlotReport on the scheduler stream
+  // Bits 2 to 63 are reserved: sent 0, ignored when set.
+  uint64 capabilities = 5;
+}
+
+// A time-stamped heartbeat message sent by the builder to the validator
+message BuilderHeartBeat {
+  uint64 time_sent_microseconds = 1; // unix-timestamp
+  // the builder is a standby: it keeps the session but does not build
+  bool standby = 2;
+  // The bits of the session's AuthProof.capabilities this builder takes on this session, in
+  // every heartbeat. A client sends a message that needs a bit only while the last heartbeat it
+  // received on the session has it. A builder that knows none leaves it 0.
+  uint64 capabilities = 3;
+}
+
+// A time-stamped heartbeat message sent by the validator to the builder
+message ValidatorHeartBeat {
+  uint64 time_sent_microseconds = 1; // unix-timestamp
+}
+
+// A ping message sent from the builder to the leader's validator.
+// Some validators have disabled ping on their boxes, which makes it difficult to find how far
+// away they are from the builder.
+// The builder shall use a randomly generated number to mitigate frontrunning Pong with a
+// deterministic id to make latency appear smaller than it is.
+message Ping {
+  uint32 id = 1;
+}
+
+// A pong message sent from the leader's validator to the builder with the same ID it received
+// originally.
+// See Ping message above for more context.
+message Pong {
+  uint32 id = 1;
+}
+
+message Socket {
+  string ip = 1;
+  uint32 port = 2;
+}
+
+// Sent by the leader's validator to the builder when it becomes the leader
+// Used to inform the builder about the current leader state
+message LeaderState {
+  uint64 slot = 1;
+  uint32 tick = 2;
+  uint32 slot_cu_budget_remaining = 3;
+  // The bank the leader builds on. A leader that does not know its parent leaves both
+  // unset, and the builder then follows the leader's shreds to find the parent.
+  optional uint64 parent_slot = 4;
+  // 32 bytes: the merkle root of the parent slot's last FEC set. May change within a slot.
+  optional bytes parent_block_id = 5;
+  // Unset when the leader does not report it. True before fast handover activation;
+  // false while an optimistic parent is unresolved.
+  optional bool atomic_batches_enabled = 6;
+  // Nanoseconds left until the leader's block closes (its scheduler stops taking batches),
+  // measured by the leader when it sends this message, 0 once the block is over.  A duration,
+  // so the builder adds it to the message's arrival and needs no clock of the leader's.
+  // The Yuca refuses a LeaderState without it, or with more than 2 s (2e9 ns) in it:
+  // an Alpenglow window's last block can start with its 4 slots, 1.6 s, left.
+  optional uint64 slot_remaining_ns = 8;
+}
+
+// Leader-to-builder tee of a Jito bundle, sent on a ForwardBundles stream.
+// Packets in execution order, adapter-local id, Jito commission for the crank.
+message ForwardedBundle {
+  repeated Packet packets = 1;
+  uint64 bundle_id = 2;
+  uint32 commission = 3;
+  string commission_pubkey = 4;
+  // Microseconds from the Block Engine's timestamp on the bundle to the leader's validator
+  // receiving it, by the two wall clocks, their offset included. 0: not measured.
+  uint32 be_rx_delay_us = 5;
+  // Microseconds from the leader's validator receiving the bundle to writing this message.
+  // 0: not measured.
+  uint32 hold_us = 6;
+}
+
+// Where the leader's validator received a transaction.
+enum TxnSource {
+  SOURCE_OTHER = 0;
+  SOURCE_QUIC = 1;
+  SOURCE_UDP = 2;
+  SOURCE_GOSSIP = 3;
+  // A Block Engine packet (SubscribePackets), not a bundle member.
+  SOURCE_BLOCK_ENGINE = 4;
+  // The validator's own send path.
+  SOURCE_SEND = 5;
+}
+
+message ForwardedTransaction {
+  // The serialized transaction, 1 to 4096 bytes.
+  bytes data = 1;
+  TxnSource source = 2;
+  // Microseconds from the leader's validator receiving it to this message's write, saturating.
+  uint32 age_us = 3;
+}
+
+// Single, non-atomic transactions the leader's validator received on its own and will not pack
+// while the builder builds its block: 1 to 32 per message, at most 16 KiB encoded but for a lone
+// transaction. The builder takes them as ordinary TPU transactions, with no answer; either side
+// may drop them.
+message ForwardedTransactions {
+  repeated ForwardedTransaction txns = 1;
+}
+
+// What the leader's validator counted in one leader slot a builder owned, sent about 1 s after
+// the slot's end. Every counter is the slot's own; one the client does not measure is 0. An
+// array shorter than its size reads 0 for the missing tail.
+message ClientSlotReport {
+  uint64 slot = 1;
+  // [6] by TxnSource: transactions the leader kept unpacked because the builder builds the block.
+  repeated uint32 local_held = 2;
+  // Block Engine bundles, and standalone packets, received in the slot.
+  uint32 be_bundles_rx = 3;
+  uint32 be_packets_rx = 4;
+  // Bundles written to the builder.
+  uint32 bundles_forwarded = 5;
+  // [3] 0 no_session, 1 queue_full, 2 malformed.
+  repeated uint32 bundles_dropped = 6;
+  // ForwardedTransaction written to the builder, and not written: no room, no session, no
+  // capability, the leader window ended.
+  uint32 txns_forwarded = 7;
+  uint32 txns_fwd_dropped = 8;
+  // [6] 0 received, 1 accepted, 2 scheduled, 3 landed, 4 unlanded, 5 kept_past_slot_end.
+  repeated uint32 batches = 9;
+  // [6] 0 pipeline, 1 queued, 2 conflict, 3 execle_busy, 4 does_not_fit, 5 not_ready:
+  // microseconds summed over the slot's batches.
+  repeated uint64 wait_us = 10;
+  // [3] 0 next_runnable, 1 next_blocked, 2 no_next.
+  repeated uint32 head_conflict = 11;
+  // The slot's last batch arrival, microseconds before the slot end (negative: after it).
+  sint32 last_ingress_lead_us = 12;
+  // Slot open to the first batch scheduled.
+  uint32 first_schedule_delay_us = 13;
+  uint64 execle_busy_us = 14;
+  // Of local_held, those whose first signature's first byte is below 4 (1 in 64), listed or not.
+  uint32 dropped_sampled = 15;
+  // The first 32 of them, 64 bytes each.
+  repeated bytes dropped_sigs = 16;
+  // Block Engine standalone packets the client kept out because they came outside its forward
+  // window, since the last one: those whose first signature's first byte is below 4 (1 in 64),
+  // listed or not. They go in the first report of the next window.
+  uint32 held_outside_sampled = 17;
+  // The first 32 of them, 64 bytes each.
+  repeated bytes held_outside_sigs = 18;
+}
+
+// An 'atomic transaction batch' is a bundle of transactions that must be processed together
+message AtomicTxnBatch {
+  uint32 seq_id = 1; // unique for a single leader rotation
+  uint64 max_schedule_slot = 2; // slot for which this bundle is valid for execution
+  repeated Packet packets = 3;
+}
+
+// A a collection of disjoint atomic transaction batches;
+// meaning that batches can be evaluated independently from each other
+message MultipleAtomicTxnBatch {
+  repeated AtomicTxnBatch batches = 3;
+}
+
+// The result of processing an atomic transaction batch
+message AtomicTxnBatchResult {
+  uint32 seq_id = 1; // unique for a single leader rotation (response to above Bundle message)
+  oneof result {
+    Committed committed = 2;
+    NotCommitted not_committed = 3;
+  }
+  // Microseconds from the leader's validator receiving the batch to encoding this
+  // result, on the leader's clock: the builder subtracts it from its own round trip
+  // to get the wire time without a common clock. 0 from a leader that does not
+  // measure it.
+  uint32 leader_residence_us = 4;
+  // Microseconds from the leader's validator receiving the batch to its scheduler's
+  // first decision on it (scheduled, or refused), on the leader's clock: the part of
+  // leader_residence_us the batch waited before it could run. 0 from a leader that
+  // does not measure it.
+  uint32 leader_queue_us = 5;
+  // Parts of leader_queue_us, saturating, 0 when not measured. Waiting for a reason that is
+  // not the batch's own: the slot not open, the tip crank pending, no worker idle.
+  uint32 leader_not_ready_us = 6;
+  // Blocked by itself: a conflict with work in flight, or not fitting the block while cost in
+  // flight could make room.
+  uint32 leader_head_us = 7;
+}
+
+// The result of processing multiple atomic transaction batches
+// Grouping is non-logical and does not imply anything
+// (does not correspond with a distinct MultipleAtomicTxnBatch, for example)
+message MultipleAtomicTxnBatchResult {
+  repeated AtomicTxnBatchResult results = 1;
+}
+
+// A Solana network packet
+message Packet {
+  bytes data = 1;
+  Meta meta = 2;
+}
+
+message Meta {
+  uint64 size = 1;
+  PacketFlags flags = 2;
+}
+
+message PacketFlags {
+  bool simple_vote_tx = 1;
+  bool revert_on_error = 2;
+}
+
+message Committed {
+  repeated TransactionCommittedResult transaction_results = 1;
+}
+message NotCommitted {
+  oneof reason {
+    TransactionError transaction_error = 1;
+    SchedulingError scheduling_error = 2;
+    GenericInvalid generic_invalid = 3;
+    DeserializationError deserialization_error = 4;
+  }
+}
+
+message DeserializationError {
+  uint32 index = 1; // index of the packet in the bundle
+  DeserializationErrorReason reason = 2; // reason for the error
+}
+
+enum DeserializationErrorReason {
+  EMPTY = 0;
+  INCONSISTENT_BUNDLE = 1;
+  BINCODE_ERROR = 2;
+  SIGNATURE_OVERFLOWED = 3;
+  SANITIZE_ERROR = 4;
+  PRIORITIZATION_FAILURE = 5;
+  VOTE_TRANSACTION_FAILURE = 6;
+  FILTER_FAILURE = 7;
+}
+
+message GenericInvalid {
+  string message = 1; // human-readable error message
+}
+
+enum SchedulingError {
+  POH_TIMEOUT = 0;
+  OUTSIDE_LEADER_SLOT = 1;
+  CONTAINER_FULL = 2;
+}
+
+message PohTimeout {}
+
+message TransactionError {
+  uint32 index = 1; // index of the transaction in the bundle
+  TransactionErrorReason reason = 2; // reason for the error
+}
+
+
+enum TransactionErrorReason {
+  ACCOUNT_IN_USE = 0;
+  ACCOUNT_LOADED_TWICE = 1;
+  ACCOUNT_NOT_FOUND = 2;
+  PROGRAM_ACCOUNT_NOT_FOUND = 3;
+  INSUFFICIENT_FUNDS_FOR_FEE = 4;
+  INVALID_ACCOUNT_FOR_FEE = 5;
+  ALREADY_PROCESSED = 6;
+  BLOCKHASH_NOT_FOUND = 7;
+  INSTRUCTION_ERROR = 8;
+  CALL_CHAIN_TOO_DEEP = 9;
+  MISSING_SIGNATURE_FOR_FEE = 10;
+  INVALID_ACCOUNT_INDEX = 11;
+  SIGNATURE_FAILURE = 12;
+  INVALID_PROGRAM_FOR_EXECUTION = 13;
+  SANITIZE_FAILURE = 14;
+  CLUSTER_MAINTENANCE = 15;
+  ACCOUNT_BORROW_OUTSTANDING = 16;
+  WOULD_EXCEED_MAX_BLOCK_COST_LIMIT = 17;
+  UNSUPPORTED_VERSION = 18;
+  INVALID_WRITABLE_ACCOUNT = 19;
+  WOULD_EXCEED_MAX_ACCOUNT_COST_LIMIT = 20;
+  WOULD_EXCEED_ACCOUNT_DATA_BLOCK_LIMIT = 21;
+  TOO_MANY_ACCOUNT_LOCKS = 22;
+  ADDRESS_LOOKUP_TABLE_NOT_FOUND = 23;
+  INVALID_ADDRESS_LOOKUP_TABLE_OWNER = 24;
+  INVALID_ADDRESS_LOOKUP_TABLE_DATA = 25;
+  INVALID_ADDRESS_LOOKUP_TABLE_INDEX = 26;
+  INVALID_RENT_PAYING_ACCOUNT = 27;
+  WOULD_EXCEED_MAX_VOTE_COST_LIMIT = 28;
+  WOULD_EXCEED_ACCOUNT_DATA_TOTAL_LIMIT = 29;
+  DUPLICATE_INSTRUCTION = 30;
+  INSUFFICIENT_FUNDS_FOR_RENT = 31;
+  MAX_LOADED_ACCOUNTS_DATA_SIZE_EXCEEDED = 32;
+  INVALID_LOADED_ACCOUNTS_DATA_SIZE_LIMIT = 33;
+  RESANITIZATION_NEEDED = 34;
+  PROGRAM_EXECUTION_TEMPORARILY_RESTRICTED = 35;
+  UNBALANCED_TRANSACTION = 36;
+  PROGRAM_CACHE_HIT_MAX_LIMIT = 37;
+  COMMIT_CANCELLED = 38;
+}
+
+message TransactionCommittedResult {
+  uint32 cus_consumed = 1;
+  uint64 feepayer_balance_lamports = 2;
+  uint32 loaded_accounts_data_size = 3;
+  bool execution_success = 4;
+}
+
+// Configuration for the builder: where the leader sends its TPU traffic and shreds. The
+// leader cranks Jito tips with the block builder and commission its block engine reports.
+message YucaConfig {
+  yuca_types.Socket tpu_sock = 3; // Socket for the TPU connection
+  yuca_types.Socket tpu_fwd_sock = 4; // Socket for the TPU forward connection
+  repeated yuca_types.Socket shred_socks = 5; // Socket(s) for forwarding leader and near-leader shreds
+}

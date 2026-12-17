@@ -705,13 +705,17 @@ impl BankingStage {
                 Builder::new()
                     .name("solBamSched".to_string())
                     .spawn(move || {
-                        let scheduler = BamScheduler::new(
+                        let mut scheduler = BamScheduler::new(
                             work_sender,
                             finished_work_receiver,
                             bam_dependencies.outbound_sender.clone(),
                             bam_shared_leader_state.clone(),
                             tip_processing,
                         );
+                        scheduler.yuca_retired = bam_dependencies.yuca_retired.clone();
+                        scheduler.yuca_results_dropped =
+                            bam_dependencies.yuca_results_dropped.clone();
+                        scheduler.yuca_waits = bam_dependencies.yuca_waits.clone();
                         let bam_sharable_banks =
                             bam_scheduler_bank_forks.read().unwrap().sharable_banks();
                         let receive_and_buffer = BamReceiveAndBuffer::new(
@@ -719,6 +723,7 @@ impl BankingStage {
                             bam_dependencies.bam_enabled.clone(),
                             bam_dependencies.batch_receiver.clone(),
                             bam_dependencies.outbound_sender.clone(),
+                            bam_dependencies.yuca_results_dropped.clone(),
                             bam_sharable_banks.clone(),
                             Some(bam_shared_leader_state),
                             jito_filter_keys.as_ref().clone(),

@@ -557,6 +557,9 @@ mod bam_manager_tests {
             bam_node_pubkey: Arc::new(ArcSwap::from_pointee(Pubkey::default())),
             bam_tpu_info: Arc::new(ArcSwap::new(Arc::new(None))),
             bam_shred_receiver_addresses: Arc::default(),
+            yuca_retired: Arc::default(),
+            yuca_results_dropped: Arc::default(),
+            yuca_waits: Arc::default(),
         };
         (dependencies, outbound_rx)
     }

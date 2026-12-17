@@ -93,17 +93,19 @@ pub(crate) fn send_not_committed(
     response_sender: &TokioSender<BamOutboundMessage>,
     seq_id: u32,
     reason: Reason,
-) {
-    let _ = response_sender.try_send(BamOutboundMessage::AtomicTxnBatchResult(
-        AtomicTxnBatchResult {
-            seq_id,
-            result: Some(atomic_txn_batch_result::Result::NotCommitted(
-                NotCommitted {
-                    reason: Some(reason),
-                },
-            )),
-        },
-    ));
+) -> bool {
+    response_sender
+        .try_send(BamOutboundMessage::AtomicTxnBatchResult(
+            AtomicTxnBatchResult {
+                seq_id,
+                result: Some(atomic_txn_batch_result::Result::NotCommitted(
+                    NotCommitted {
+                        reason: Some(reason),
+                    },
+                )),
+            },
+        ))
+        .is_ok()
 }
 
 /// Builds per-transaction results from consume output for BAM responses.

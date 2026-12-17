@@ -58,7 +58,7 @@ use {
     std::{
         sync::{
             Arc,
-            atomic::{AtomicBool, AtomicU8, Ordering},
+            atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
         },
         time::{Duration, Instant},
     },
@@ -89,6 +89,8 @@ fn deserialization_error(index: usize, reason: DeserializationErrorReason) -> Re
 pub struct BamReceiveAndBuffer {
     bam_enabled: Arc<AtomicU8>,
     response_sender: TokioSender<BamOutboundMessage>,
+    /// Yuca: results `response_sender` had no room for, or was closed to.
+    results_dropped: Arc<AtomicU64>,
     parsed_batch_receiver: crossbeam_channel::Receiver<ParsedBatch>,
     recv_stats_receiver: crossbeam_channel::Receiver<ReceivingStats>,
     parsing_thread: Option<std::thread::JoinHandle<()>>,
@@ -115,6 +117,7 @@ impl BamReceiveAndBuffer {
         bam_enabled: Arc<AtomicU8>,
         bundle_receiver: crossbeam_channel::Receiver<MultipleAtomicTxnBatch>,
         response_sender: TokioSender<BamOutboundMessage>,
+        results_dropped: Arc<AtomicU64>,
         sharable_banks: SharableBanks,
         shared_leader_state: Option<SharedLeaderState>,
         blacklisted_accounts: HashSet<Pubkey>,
@@ -129,6 +132,7 @@ impl BamReceiveAndBuffer {
         let shutdown = Arc::new(AtomicBool::new(false));
         let shutdown_clone = shutdown.clone();
         let response_sender_clone = response_sender.clone();
+        let results_dropped_clone = results_dropped.clone();
         let parsing_leader_state = shared_leader_state.clone();
         let parsing_thread = std::thread::spawn(move || {
             Self::run_parsing(
@@ -138,6 +142,7 @@ impl BamReceiveAndBuffer {
                 parsed_batch_sender,
                 recv_stats_sender,
                 response_sender_clone,
+                results_dropped_clone,
                 sharable_banks,
                 parsing_leader_state,
                 blacklisted_accounts,
@@ -149,6 +154,7 @@ impl BamReceiveAndBuffer {
         Self {
             bam_enabled,
             response_sender,
+            results_dropped,
             parsed_batch_receiver,
             recv_stats_receiver,
             parsing_thread: Some(parsing_thread),
@@ -161,7 +167,7 @@ impl BamReceiveAndBuffer {
         }
     }
 
-    #[cfg_attr(test, allow(clippy::too_many_arguments))]
+    #[allow(clippy::too_many_arguments)]
     fn run_parsing(
         exit: Arc<AtomicBool>,
         shutdown: Arc<AtomicBool>,
@@ -169,6 +175,7 @@ impl BamReceiveAndBuffer {
         parsed_batch_sender: crossbeam_channel::Sender<ParsedBatch>,
         recv_stats_sender: crossbeam_channel::Sender<ReceivingStats>,
         response_sender: TokioSender<BamOutboundMessage>,
+        results_dropped: Arc<AtomicU64>,
         sharable_banks: SharableBanks,
         shared_leader_state: Option<SharedLeaderState>,
         blacklisted_accounts: HashSet<Pubkey>,
@@ -291,8 +298,10 @@ impl BamReceiveAndBuffer {
                     },
                 );
 
-                if let Err((reason, seq_id)) = result {
-                    send_not_committed(&response_sender, seq_id, reason);
+                if let Err((reason, seq_id)) = result
+                    && !send_not_committed(&response_sender, seq_id, reason)
+                {
+                    results_dropped.fetch_add(1, Ordering::Relaxed);
                 }
             }
             debug_assert_eq!(verification_result_offset, verification_results.len());
@@ -323,7 +332,9 @@ impl BamReceiveAndBuffer {
 
     fn send_scheduling_error_txn_batch_result(&self, seq_id: u32, error: SchedulingError) {
         let reason = Reason::SchedulingError(error as i32);
-        send_not_committed(&self.response_sender, seq_id, reason);
+        if !send_not_committed(&self.response_sender, seq_id, reason) {
+            self.results_dropped.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     fn should_buffer_batches(&self) -> bool {
@@ -1042,7 +1053,7 @@ pub(crate) mod tests {
         ))
     }
 
-    fn v1_transaction_with_wire_size(
+    pub(crate) fn v1_transaction_with_wire_size(
         payer: &Keypair,
         blockhash: Hash,
         target_size: usize,
@@ -1195,6 +1206,7 @@ pub(crate) mod tests {
             Arc::new(AtomicU8::new(BamConnectionState::Connected as u8)),
             receiver,
             response_sender,
+            Arc::default(),
             bank_forks.read().unwrap().sharable_banks(),
             shared_leader_state,
             blacklisted_accounts,
@@ -1373,6 +1385,7 @@ pub(crate) mod tests {
                     parsed_batch_sender,
                     unbounded().0,
                     response_sender,
+                    Arc::default(),
                     sharable_banks,
                     None,
                     HashSet::new(),
@@ -1653,6 +1666,67 @@ pub(crate) mod tests {
         let (seq_id, reason) = not_committed(response_receiver.blocking_recv().unwrap());
         assert_eq!(seq_id, 1);
         assert!(matches!(reason, Reason::DeserializationError(_)));
+        exit.store(true, Ordering::Relaxed);
+    }
+
+    /// Yuca: a result the outbound channel cannot take, full or closed, is counted, whether the
+    /// parser refuses the batch or the receive path does.
+    #[test]
+    fn test_yuca_results_dropped_counted() {
+        let (bank_forks, _mint_keypair) = test_bank_forks();
+        let (sender, receiver) = unbounded();
+        let (response_sender, mut response_receiver) =
+            tokio::sync::mpsc::channel::<BamOutboundMessage>(1);
+        let dropped = Arc::new(AtomicU64::new(0));
+        let exit = Arc::new(AtomicBool::new(false));
+        let receive_and_buffer = BamReceiveAndBuffer::new(
+            exit.clone(),
+            Arc::new(AtomicU8::new(BamConnectionState::Connected as u8)),
+            receiver,
+            response_sender,
+            dropped.clone(),
+            bank_forks.read().unwrap().sharable_banks(),
+            None,
+            HashSet::new(),
+        );
+
+        // Fills the channel.
+        receive_and_buffer
+            .send_scheduling_error_txn_batch_result(1, SchedulingError::OutsideLeaderSlot);
+        assert_eq!(dropped.load(Ordering::Relaxed), 0);
+        receive_and_buffer
+            .send_scheduling_error_txn_batch_result(2, SchedulingError::OutsideLeaderSlot);
+        receive_and_buffer
+            .send_scheduling_error_txn_batch_result(3, SchedulingError::ContainerFull);
+        assert_eq!(dropped.load(Ordering::Relaxed), 2);
+
+        // Refused by the parser: an empty packet.
+        let mut batch = batch_with_packet_data(Bytes::new());
+        batch.seq_id = 4;
+        sender
+            .send(MultipleAtomicTxnBatch {
+                batches: vec![batch],
+                ..Default::default()
+            })
+            .unwrap();
+        let start = Instant::now();
+        while dropped.load(Ordering::Relaxed) < 3 {
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "parser did not drop its result"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        let Ok(BamOutboundMessage::AtomicTxnBatchResult(result)) = response_receiver.try_recv()
+        else {
+            panic!("the first result must be sent");
+        };
+        assert_eq!(result.seq_id, 1);
+        drop(response_receiver);
+        receive_and_buffer
+            .send_scheduling_error_txn_batch_result(5, SchedulingError::ContainerFull);
+        assert_eq!(dropped.load(Ordering::Relaxed), 4);
         exit.store(true, Ordering::Relaxed);
     }
 

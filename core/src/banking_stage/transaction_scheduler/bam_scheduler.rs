@@ -28,6 +28,7 @@ use {
             },
         },
         proxy::block_engine_stage::BlockBuilderFeeInfo,
+        yuca_manager::{BatchWait, BatchWaits, RetiredBatches},
     },
     crossbeam_channel::{Receiver, Sender},
     histogram::Histogram,
@@ -49,7 +50,10 @@ use {
     std::{
         borrow::Borrow,
         collections::BTreeMap,
-        sync::Arc,
+        sync::{
+            Arc,
+            atomic::{AtomicU64, Ordering},
+        },
         time::{Duration, Instant},
     },
     tokio::sync::mpsc::Sender as TokioSender,
@@ -112,6 +116,16 @@ pub struct BamScheduler<Tx: TransactionWithMeta> {
     inflight_reserved_cost: u64,
     /// Deferred or returned batches in original dispatch order, with their last attempted estimate.
     pending_admission: BTreeMap<u64, (TransactionPriorityId, Option<u64>)>,
+    /// Yuca: batches of a builder switched away from, dropped unanswered before they run.
+    pub(in crate::banking_stage) yuca_retired: Arc<RetiredBatches>,
+    /// Yuca: results `response_sender` had no room for, or was closed to.
+    pub(in crate::banking_stage) yuca_results_dropped: Arc<AtomicU64>,
+    /// Yuca: when each batch was dispatched, for its result.
+    pub(in crate::banking_stage) yuca_waits: Arc<BatchWaits>,
+    /// Yuca: the slot batches can be dispatched in, and since when.
+    yuca_slot_ready: Option<(Slot, Instant)>,
+    /// Yuca: by seq_id, when a batch still waiting was first deferred on the block limit.
+    yuca_deferred_at: IntMap<u32, Instant>,
 }
 
 // Each work item contains one BAM batch, which may contain multiple transactions.
@@ -223,6 +237,11 @@ impl<Tx: TransactionWithMeta> BamScheduler<Tx> {
             prepared_tip_config: None,
             inflight_reserved_cost: 0,
             pending_admission: BTreeMap::new(),
+            yuca_retired: Arc::default(),
+            yuca_results_dropped: Arc::default(),
+            yuca_waits: Arc::default(),
+            yuca_slot_ready: None,
+            yuca_deferred_at: IntMap::default(),
         }
     }
 
@@ -275,6 +294,11 @@ impl<Tx: TransactionWithMeta> BamScheduler<Tx> {
                 container.remove_by_id(next_batch_id.id);
                 continue;
             };
+            // Yuca: retired, dropped unanswered.
+            if self.yuca_retired.drops(seq_id) {
+                container.remove_by_id(next_batch_id.id);
+                continue;
+            }
 
             if max_schedule_slot < slot {
                 // If the slot has changed, we cannot schedule this batch
@@ -409,6 +433,14 @@ impl<Tx: TransactionWithMeta> BamScheduler<Tx> {
                 continue;
             };
 
+            // Yuca: retired after it entered the graph, dropped unanswered.
+            if self.yuca_retired.drops(seq_id) {
+                self.insertion_to_prio_graph_time.remove(&seq_id);
+                self.yuca_deferred_at.remove(&seq_id);
+                container.remove_by_id(id.id);
+                self.prio_graph.unblock(&id);
+                continue;
+            }
             // Insertion checked slot expiry; a slot change drains the graph and pending head.
             // Validate borrowed transactions before allocating or acquiring a work object.
             let check_error = {
@@ -425,6 +457,7 @@ impl<Tx: TransactionWithMeta> BamScheduler<Tx> {
             if let Some((index, err)) = check_error {
                 self.num_cleaned += 1;
                 self.insertion_to_prio_graph_time.remove(&seq_id);
+                self.yuca_deferred_at.remove(&seq_id);
                 container.remove_by_id(id.id);
                 self.prio_graph.unblock(&id);
                 self.send_back_result(
@@ -489,6 +522,9 @@ impl<Tx: TransactionWithMeta> BamScheduler<Tx> {
                 self.recycle_work_object(work);
                 self.pending_admission
                     .insert(batch_id.index(), (id, Some(self.inflight_reserved_cost)));
+                if self.yuca_waits.on() {
+                    self.yuca_deferred_at.entry(seq_id).or_insert(now);
+                }
                 return Ok(num_scheduled);
             };
             work.batch_id = batch_id;
@@ -503,6 +539,14 @@ impl<Tx: TransactionWithMeta> BamScheduler<Tx> {
                 ));
             }
             self.inflight_reserved_cost += reserved_cost;
+            self.yuca_waits.dispatched(
+                seq_id,
+                BatchWait {
+                    dispatched: now,
+                    slot_ready: self.yuca_slot_ready.map(|(_, ready)| ready),
+                    deferred: self.yuca_deferred_at.remove(&seq_id),
+                },
+            );
             // Time from insertion to dispatch, including any cost-admission deferral.
             if let Some(insertion_time) = self.insertion_to_prio_graph_time.remove(&seq_id) {
                 let elapsed_us = now.duration_since(insertion_time).as_micros() as u64;
@@ -543,13 +587,19 @@ impl<Tx: TransactionWithMeta> BamScheduler<Tx> {
     }
 
     fn send_no_leader_slot_bundle_result(&mut self, seq_id: u32) {
+        // Yuca: a retired batch the slot's end drains goes unanswered too.
+        if self.yuca_retired.drops(seq_id) {
+            return;
+        }
         self.num_cleared += 1;
         let reason = Reason::SchedulingError(SchedulingError::OutsideLeaderSlot as i32);
-        send_not_committed(&self.response_sender, seq_id, reason);
+        if !send_not_committed(&self.response_sender, seq_id, reason) {
+            self.yuca_results_dropped.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     fn send_back_result(&self, seq_id: u32, result: atomic_txn_batch_result::Result) {
-        let _ = self
+        let sent = self
             .response_sender
             .try_send(BamOutboundMessage::AtomicTxnBatchResult(
                 AtomicTxnBatchResult {
@@ -557,6 +607,9 @@ impl<Tx: TransactionWithMeta> BamScheduler<Tx> {
                     result: Some(result),
                 },
             ));
+        if sent.is_err() {
+            self.yuca_results_dropped.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     /// Generates a `bundle_result::Result` based on the processed results for 'revert_on_error' batches.
@@ -682,6 +735,7 @@ impl<Tx: TransactionWithMeta> BamScheduler<Tx> {
 
         self.prio_graph.clear();
         self.insertion_to_prio_graph_time.clear();
+        self.yuca_deferred_at.clear();
     }
 
     /// Reports once the slot has ended and its in-flight work has drained.
@@ -754,6 +808,9 @@ impl<Tx: TransactionWithMeta> Scheduler<Tx> for BamScheduler<Tx> {
             && !bank.is_complete()
             && Some(bank.slot()) == self.slot
         {
+            if self.yuca_slot_ready.map(|(slot, _)| slot) != self.slot {
+                self.yuca_slot_ready = self.slot.map(|slot| (slot, Instant::now()));
+            }
             self.pull_into_prio_graph(container, bank);
             num_scheduled = self.send_to_workers(container, bank)?;
         }
@@ -916,7 +973,7 @@ mod tests {
         solana_transaction::{Transaction, sanitized::SanitizedTransaction},
         solana_transaction_error::TransactionError,
         std::{
-            sync::{Arc, RwLock},
+            sync::{Arc, RwLock, atomic::Ordering},
             time::{Duration, Instant},
         },
     };
@@ -1676,6 +1733,149 @@ mod tests {
         (test, container, bank, decision)
     }
 
+    /// Yuca: each dispatch is recorded for the client, with since when the slot was ready and
+    /// when the batch was first put off for not fitting. Under BAM nothing is.
+    #[test_case::test_case(false; "bam")]
+    #[test_case::test_case(true; "yuca")]
+    fn test_yuca_waits_recorded_at_dispatch(yuca: bool) {
+        let (mut test, bank) = admission_scheduler();
+        let estimate = estimated_cost(&bank);
+        set_block_cost_limit(&bank, estimate + estimate / 2);
+        let waits = Arc::clone(&test.scheduler.yuca_waits);
+        waits.set_on(yuca);
+        let transfer = || prioritized_tranfers(&Keypair::new(), [Pubkey::new_unique()], 1000, 0);
+        let mut container = TransactionStateContainer::with_capacity(8);
+        insert_admission_batch(&mut container, [transfer()], 0);
+        insert_admission_batch(&mut container, [transfer()], 1);
+        let decision = BufferedPacketsDecision::Consume(bank.clone());
+        test.receive_completed(&mut container, &decision);
+
+        // The first fits; the second waits for what the first does not use.
+        let before = Instant::now();
+        assert_eq!(test.schedule(&mut container), 1);
+        let mut work = test.consume_work_receiver.try_recv().unwrap();
+        assert_eq!(test.scheduler.pending_admission.len(), 1);
+        let first = waits.take(0);
+        assert_eq!(waits.take(1), None);
+        settle_committed(&bank, &mut work, 150);
+        finish_committed(&mut test, &mut container, &decision, work, 150);
+        assert_eq!(test.schedule(&mut container), 1);
+        let second = waits.take(1);
+        if !yuca {
+            assert_eq!((first, second), (None, None));
+            assert!(test.scheduler.yuca_deferred_at.is_empty());
+            return;
+        }
+        let (first, second) = (first.unwrap(), second.unwrap());
+        let ready = first.slot_ready.unwrap();
+        assert!(before <= ready && ready <= first.dispatched);
+        assert_eq!(first.deferred, None);
+        assert_eq!(second.slot_ready, Some(ready));
+        let deferred = second.deferred.unwrap();
+        assert!(first.dispatched <= deferred && deferred <= second.dispatched);
+        assert!(test.scheduler.yuca_deferred_at.is_empty());
+    }
+
+    /// Yuca: a batch of a builder switched away from never runs nor gets an answer, from the
+    /// container, the graph, or the slot's end; the new builder's run. Under BAM, all run.
+    #[test_case::test_case(false; "bam")]
+    #[test_case::test_case(true; "yuca_switch")]
+    fn test_yuca_retired_batches_dropped_unanswered(switch: bool) {
+        let (mut test, bank) = admission_scheduler();
+        set_block_cost_limit(&bank, u64::MAX);
+        let mut container = TransactionStateContainer::with_capacity(32);
+        let insert_for = |container: &mut TransactionStateContainer<Tx>, seq_id, slot| {
+            let transfer = prioritized_tranfers(&Keypair::new(), [Pubkey::new_unique()], 1000, 0);
+            container
+                .insert_new_batch(
+                    std::iter::once((transfer, MaxAge::MAX)).collect(),
+                    u64::MAX - u64::from(seq_id),
+                    false,
+                    slot,
+                    seq_id,
+                )
+                .unwrap();
+        };
+        let insert = |container: &mut _, seq_id| insert_for(container, seq_id, u64::MAX);
+        let decision = BufferedPacketsDecision::Consume(bank.clone());
+        test.receive_completed(&mut container, &decision);
+        // 0 and 1 in the graph, 2 (for a slot over) and 3 in the container when the builder
+        // switches before 3.
+        insert(&mut container, 0);
+        insert(&mut container, 1);
+        test.scheduler.pull_into_prio_graph(&mut container, &bank);
+        insert_for(&mut container, 2, bank.slot() - 1);
+        insert(&mut container, 3);
+        if switch {
+            test.scheduler.yuca_retired.retire_before(3);
+        }
+        test.schedule(&mut container);
+        let mut dispatched: Vec<_> = test
+            .consume_work_receiver
+            .try_iter()
+            .map(|work| test.scheduler.inflight_batch_info[&work.batch_id].seq_id)
+            .collect();
+        dispatched.sort_unstable();
+        assert_eq!(dispatched, if switch { vec![3] } else { vec![0, 1, 3] });
+
+        // One of before the switch failing its checks (no such blockhash) as it enters the graph.
+        test.scheduler.extra_checks_enabled = true;
+        insert(&mut container, u32::MAX - 1);
+        test.scheduler.pull_into_prio_graph(&mut container, &bank);
+        test.scheduler.extra_checks_enabled = false;
+
+        // The slot ends with one of before the switch (wrapping) and one after still queued.
+        insert(&mut container, u32::MAX);
+        insert(&mut container, 7);
+        test.receive_completed(&mut container, &BufferedPacketsDecision::Forward);
+        let mut answered = vec![];
+        while let Ok(BamOutboundMessage::AtomicTxnBatchResult(result)) =
+            test.response_receiver.try_recv()
+        {
+            answered.push(result.seq_id);
+        }
+        answered.sort_unstable();
+        assert_eq!(
+            answered,
+            if switch {
+                vec![7]
+            } else {
+                vec![2, 7, u32::MAX - 1, u32::MAX]
+            }
+        );
+        assert!(container.is_empty());
+    }
+
+    /// Yuca: a result the outbound channel cannot take, full or closed, is counted.
+    #[test]
+    fn test_yuca_results_dropped_counted() {
+        let (consume_work_sender, _consume_work_receiver) = unbounded();
+        let (_finished_consume_work_sender, finished_consume_work_receiver) = unbounded();
+        let (response_sender, mut response_receiver) = tokio::sync::mpsc::channel(1);
+        let mut scheduler = BamScheduler::<Tx>::new(
+            consume_work_sender,
+            finished_consume_work_receiver,
+            response_sender,
+            SharedLeaderState::new(0, None, None),
+            None,
+        );
+        let results_dropped = scheduler.yuca_results_dropped.clone();
+        let dropped = || results_dropped.load(Ordering::Relaxed);
+
+        scheduler.send_no_leader_slot_bundle_result(1);
+        assert_eq!(dropped(), 0);
+        scheduler.send_no_leader_slot_bundle_result(2);
+        assert_eq!(dropped(), 1);
+        let Ok(BamOutboundMessage::AtomicTxnBatchResult(result)) = response_receiver.try_recv()
+        else {
+            panic!("the first result must be sent");
+        };
+        assert_eq!(result.seq_id, 1);
+        drop(response_receiver);
+        scheduler.send_no_leader_slot_bundle_result(3);
+        assert_eq!(dropped(), 2);
+    }
+
     #[test]
     fn test_admission_stops_at_worker_capacity() {
         let (mut test, bank) = admission_scheduler();
@@ -1815,6 +2015,113 @@ mod tests {
         assert!(matches!(result, Committed(_)));
         assert_eq!(block_cost_and_in_flight(&bank).1, 0);
         assert!(test.scheduler.inflight_batch_info.is_empty());
+    }
+
+    /// Yuca: no batch runs before the leader answered every earlier batch it conflicts with, and
+    /// the answers leave in the order the leader gave them. A is deferred by cost behind an
+    /// independent X; B shares A's fee payer and fits the block, so only A's answer may release it.
+    #[test]
+    fn test_conflicting_batch_waits_for_deferred_batch_result() {
+        let (mut test, bank) = admission_scheduler();
+        let estimate = estimated_cost(&bank);
+        // X requests far more than it uses, so settling it frees room for both A and B.
+        let x_payer = Keypair::new();
+        let x = RuntimeTransaction::from_transaction_for_tests(Transaction::new(
+            &[&x_payer],
+            Message::new(
+                &[
+                    ComputeBudgetInstruction::set_compute_unit_limit(1_000_000),
+                    transfer(&x_payer.pubkey(), &Pubkey::new_unique(), 1),
+                ],
+                Some(&x_payer.pubkey()),
+            ),
+            Hash::default(),
+        ));
+        let x_estimate = QosService::compute_transaction_costs(
+            &bank.feature_set,
+            std::iter::once(&x),
+            std::iter::once(Ok(())),
+        )[0]
+        .as_ref()
+        .unwrap()
+        .sum();
+        // A does not fit behind X's reservation, but X's refund can make room: A waits.
+        let limit = x_estimate + estimate / 2;
+        set_block_cost_limit(&bank, limit);
+        let payer = Keypair::new();
+        let mut container = TransactionStateContainer::with_capacity(8);
+        insert_admission_batch(&mut container, [x], 0);
+        for seq_id in [1, 2] {
+            insert_admission_batch(
+                &mut container,
+                [prioritized_tranfers(
+                    &payer,
+                    [Pubkey::new_unique()],
+                    1000,
+                    0,
+                )],
+                seq_id,
+            );
+        }
+        let decision = BufferedPacketsDecision::Consume(bank.clone());
+        test.receive_completed(&mut container, &decision);
+        let dispatch = |test: &mut TestScheduler, container: &mut TransactionStateContainer<Tx>| {
+            test.schedule(container);
+            test.consume_work_receiver
+                .try_iter()
+                .map(|work| {
+                    (
+                        test.scheduler.inflight_batch_info[&work.batch_id].seq_id,
+                        work,
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let seq_ids = |dispatched: &[(u32, ConsumeWork<Tx>)]| {
+            dispatched.iter().map(|(seq_id, _)| *seq_id).collect_vec()
+        };
+
+        let mut dispatched = dispatch(&mut test, &mut container);
+        assert_eq!(seq_ids(&dispatched), [0]);
+        assert_eq!(test.scheduler.pending_admission.len(), 1);
+        assert!(dispatch(&mut test, &mut container).is_empty());
+        assert!(test.response_receiver.try_recv().is_err());
+
+        let (_, mut work_x) = dispatched.pop().unwrap();
+        settle_committed(&bank, &mut work_x, 150);
+        finish_committed(&mut test, &mut container, &decision, work_x, 150);
+        assert!(matches!(
+            next_result(&mut test.response_receiver),
+            (0, Committed(_))
+        ));
+
+        // A runs; B would fit the block too, but conflicts with A, which is still unanswered.
+        let mut dispatched = dispatch(&mut test, &mut container);
+        assert_eq!(seq_ids(&dispatched), [1]);
+        assert!(test.scheduler.pending_admission.is_empty());
+        assert!(block_cost_and_in_flight(&bank).0 + estimate <= limit);
+        assert!(dispatch(&mut test, &mut container).is_empty());
+        assert!(test.response_receiver.try_recv().is_err());
+
+        let (_, mut work_a) = dispatched.pop().unwrap();
+        settle_committed(&bank, &mut work_a, 150);
+        finish_committed(&mut test, &mut container, &decision, work_a, 150);
+        assert!(matches!(
+            next_result(&mut test.response_receiver),
+            (1, Committed(_))
+        ));
+
+        let mut dispatched = dispatch(&mut test, &mut container);
+        assert_eq!(seq_ids(&dispatched), [2]);
+        let (_, mut work_b) = dispatched.pop().unwrap();
+        settle_committed(&bank, &mut work_b, 150);
+        finish_committed(&mut test, &mut container, &decision, work_b, 150);
+        assert!(matches!(
+            next_result(&mut test.response_receiver),
+            (2, Committed(_))
+        ));
+        assert!(test.response_receiver.try_recv().is_err());
+        assert_eq!(container.buffer_size(), 0);
     }
 
     #[test_case::test_case(1; "single_transaction")]

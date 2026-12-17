@@ -1,5 +1,8 @@
 use {
-    crate::shred_receiver_addresses::parse_shred_receiver_addresses,
+    crate::{
+        commands::yuca::{self, YucaInfo},
+        shred_receiver_addresses::parse_shred_receiver_addresses,
+    },
     agave_event_system::stream_policy::StreamPolicy,
     agave_votor::{
         event::VotorEvent, vote_history::VoteHistory, vote_history_storage::VoteHistoryStorage,
@@ -32,6 +35,7 @@ use {
             BlockProductionMethod, SchedulerPacing, TransactionStructure, ValidatorStartProgress,
             should_require_vote_history_file,
         },
+        yuca_config::YucaControl,
     },
     solana_geyser_plugin_manager::GeyserPluginManagerRequest,
     solana_gossip::contact_info::{ContactInfo, Protocol, SOCKET_ADDR_UNSPECIFIED},
@@ -74,6 +78,7 @@ pub struct AdminRpcRequestMetadata {
     pub rpc_to_plugin_manager_sender: Option<Sender<GeyserPluginManagerRequest>>,
     pub enable_scheduler_bindings: bool,
     pub bam_url: Arc<ArcSwap<Option<BamUrl>>>,
+    pub yuca: Option<Arc<YucaControl>>,
 }
 
 impl Metadata for AdminRpcRequestMetadata {}
@@ -348,6 +353,20 @@ pub trait AdminRpc {
         bam_url: Option<String>,
         direct: Option<bool>,
     ) -> Result<()>;
+
+    /// Applies the whole change or none of it; `builder` (0 the primary, the default, 1 the
+    /// secondary) is the one `url` sets.
+    #[rpc(meta, name = "setYucaConfig")]
+    fn set_yuca_config(
+        &self,
+        meta: Self::Metadata,
+        enable: Option<bool>,
+        builder: Option<usize>,
+        url: Option<String>,
+    ) -> Result<YucaInfo>;
+
+    #[rpc(meta, name = "getYucaConfig")]
+    fn get_yuca_config(&self, meta: Self::Metadata) -> Result<YucaInfo>;
 
     #[rpc(meta, name = "setRelayerConfig")]
     fn set_relayer_config(
@@ -698,11 +717,29 @@ impl AdminRpc for AdminRpcImpl {
                 "BAM conflicts with external scheduler bindings",
             ));
         }
+        if meta.yuca.is_some() && bam_url.is_some() {
+            return Err(Error::invalid_params("BAM conflicts with Yuca"));
+        }
+
         let bam_url =
             crate::commands::bam::parse_bam_config(bam_url.as_deref(), direct.unwrap_or_default())
                 .map_err(|err| Error::invalid_params(err.to_string()))?;
         meta.bam_url.store(Arc::new(bam_url));
         Ok(())
+    }
+
+    fn set_yuca_config(
+        &self,
+        meta: Self::Metadata,
+        enable: Option<bool>,
+        builder: Option<usize>,
+        url: Option<String>,
+    ) -> Result<YucaInfo> {
+        yuca::set_config(&meta, enable, builder, url)
+    }
+
+    fn get_yuca_config(&self, meta: Self::Metadata) -> Result<YucaInfo> {
+        yuca::get_config(&meta)
     }
 
     fn set_identity(
@@ -1489,6 +1526,7 @@ mod tests {
                 rpc_to_plugin_manager_sender: None,
                 enable_scheduler_bindings: false,
                 bam_url: Arc::new(ArcSwap::from_pointee(None)),
+                yuca: None,
             };
             let mut io = MetaIoHandler::default();
             io.extend_with(AdminRpcImpl.to_delegate());
@@ -1689,6 +1727,7 @@ mod tests {
                 rpc_to_plugin_manager_sender: None,
                 enable_scheduler_bindings: false,
                 bam_url: Arc::new(ArcSwap::from_pointee(None)),
+                yuca: None,
             };
 
             let validator = Validator::new(
@@ -1780,6 +1819,7 @@ mod tests {
             rpc_to_plugin_manager_sender: None,
             enable_scheduler_bindings: false,
             bam_url: Arc::new(ArcSwap::from_pointee(None)),
+            yuca: None,
         };
 
         let snapshot_controller = meta.snapshot_controller();
@@ -1878,6 +1918,7 @@ mod tests {
             rpc_to_plugin_manager_sender: None,
             enable_scheduler_bindings: false,
             bam_url: Arc::new(ArcSwap::from_pointee(None)),
+            yuca: None,
         };
 
         let response = io.handle_request_sync(request, meta_no_post_init);

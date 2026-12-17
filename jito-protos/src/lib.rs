@@ -30,4 +30,12 @@ pub mod proto {
     pub mod bam_types {
         tonic::include_proto!("bam_types");
     }
+
+    pub mod yuca_api {
+        tonic::include_proto!("yuca_api");
+    }
+
+    pub mod yuca_types {
+        tonic::include_proto!("yuca_types");
+    }
 }

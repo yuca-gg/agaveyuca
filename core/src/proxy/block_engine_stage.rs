@@ -15,6 +15,7 @@ use {
             call_with_timeout, proto_packets_to_batch, report_proxy_error, spawn_runtime_thread,
         },
         tonic_endpoint,
+        yuca_hooks::{self, YucaBundleSender},
     },
     ahash::HashMapExt,
     arc_swap::ArcSwap,
@@ -51,6 +52,7 @@ struct BlockEngineStageStats {
     num_bundle_packets: u64,
     num_packets: u64,
     num_empty_packets: u64,
+    num_yuca_tee_dropped: u64,
     num_empty_bundles: u64,
 }
 
@@ -63,7 +65,8 @@ impl Drop for BlockEngineStageStats {
             ("num_empty_bundles", self.num_empty_bundles, i64),
             ("num_bundle_packets", self.num_bundle_packets, i64),
             ("num_packets", self.num_packets, i64),
-            ("num_empty_packets", self.num_empty_packets, i64)
+            ("num_empty_packets", self.num_empty_packets, i64),
+            ("num_yuca_tee_dropped", self.num_yuca_tee_dropped, i64)
         );
     }
 }
@@ -96,6 +99,7 @@ struct StageContext {
     block_engine_config: Arc<ArcSwap<BlockEngineConfig>>,
     cluster_info: Arc<ClusterInfo>,
     bundle_tx: Sender<Vec<PacketBundle>>,
+    yuca_bundle_tee: Option<YucaBundleSender>,
     packet_tx: agave_wake_channel::Sender<PacketBatch>,
     banking_packet_sender: BankingPacketSender,
     exit: Arc<AtomicBool>,
@@ -120,10 +124,13 @@ enum ProbeError {
 }
 
 impl BlockEngineStage {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         block_engine_config: Arc<ArcSwap<BlockEngineConfig>>,
         // Channel that bundles get piped through.
         bundle_tx: Sender<Vec<PacketBundle>>,
+        // Copy of each bundle for the Yuca connection, in Yuca mode.
+        yuca_bundle_tee: Option<YucaBundleSender>,
         // The keypair stored here is used to sign auth challenges.
         cluster_info: Arc<ClusterInfo>,
         // Channel that non-trusted packets get piped through.
@@ -139,6 +146,7 @@ impl BlockEngineStage {
             block_engine_config,
             cluster_info,
             bundle_tx,
+            yuca_bundle_tee,
             packet_tx,
             banking_packet_sender,
             exit,
@@ -414,13 +422,18 @@ impl BlockEngineStage {
                     let resp = maybe_packet
                         .map_err(ProxyError::from)?
                         .ok_or(ProxyError::GrpcStreamDisconnected)?;
-                    Self::handle_block_engine_packets(resp, &ctx.packet_tx, &ctx.banking_packet_sender, local_config.trust_packets, &mut block_engine_stats)?;
+                    Self::handle_block_engine_packets(resp, &ctx.packet_tx, &ctx.banking_packet_sender, local_config.trust_packets, ctx.yuca_bundle_tee.is_some(), &mut block_engine_stats)?;
                 }
                 maybe_bundles = bundle_stream.message() => {
                     let resp = maybe_bundles
                         .map_err(ProxyError::from)?
                         .ok_or(ProxyError::GrpcStreamDisconnected)?;
-                    Self::handle_block_engine_bundles(resp, &ctx.bundle_tx, &mut block_engine_stats)?;
+                    Self::handle_block_engine_bundles(
+                        resp,
+                        &ctx.bundle_tx,
+                        ctx.yuca_bundle_tee.as_ref(),
+                        &mut block_engine_stats,
+                    )?;
                 }
                 _ = metrics_and_auth_tick.tick() => {
                     block_engine_stats = BlockEngineStageStats::default();
@@ -637,9 +650,11 @@ impl BlockEngineStage {
     fn handle_block_engine_bundles(
         bundles_response: block_engine::SubscribeBundlesResponse,
         bundle_sender: &Sender<Vec<PacketBundle>>,
+        yuca_bundle_tee: Option<&YucaBundleSender>,
         block_engine_stats: &mut BlockEngineStageStats,
     ) -> crate::proxy::Result<()> {
         let mut bundle_packets = 0u64;
+        let mut be_rx_delays_us = Vec::new();
         let bundles: Vec<PacketBundle> = bundles_response
             .bundles
             .into_iter()
@@ -648,6 +663,10 @@ impl BlockEngineStage {
                     block_engine_stats.num_empty_bundles += 1;
                     return None;
                 };
+                let timestamp = inner.header.and_then(|header| header.ts);
+                be_rx_delays_us.push(yuca_hooks::be_rx_delay_us(
+                    timestamp.map(|timestamp| (timestamp.seconds, timestamp.nanos)),
+                ));
                 let packet_batch = proto_packets_to_batch(inner.packets);
                 bundle_packets += packet_batch.len() as u64;
                 Some(PacketBundle::new(packet_batch))
@@ -655,6 +674,8 @@ impl BlockEngineStage {
             .collect();
         block_engine_stats.num_bundles += bundles.len() as u64;
         block_engine_stats.num_bundle_packets += bundle_packets;
+        block_engine_stats.num_yuca_tee_dropped +=
+            yuca_hooks::tee_bundles(yuca_bundle_tee, &bundles, &be_rx_delays_us);
 
         // NOTE: bundles are sanitized in bundle_sanitizer module
         bundle_sender
@@ -667,13 +688,17 @@ impl BlockEngineStage {
         packet_tx: &agave_wake_channel::Sender<PacketBatch>,
         banking_packet_sender: &BankingPacketSender,
         trust_packets: bool,
+        yuca_mode: bool,
         block_engine_stats: &mut BlockEngineStageStats,
     ) -> crate::proxy::Result<()> {
         let Some(batch) = resp.batch.filter(|batch| !batch.packets.is_empty()) else {
             block_engine_stats.num_empty_packets += 1;
             return Ok(());
         };
-        let packet_batch = proto_packets_to_batch(batch.packets);
+        let mut packet_batch = proto_packets_to_batch(batch.packets);
+        if yuca_mode {
+            yuca_hooks::mark_block_engine_packets(&mut packet_batch);
+        }
         block_engine_stats.num_packets += packet_batch.len() as u64;
 
         if trust_packets {
@@ -769,15 +794,35 @@ impl BlockEngineStage {
         if bam_enabled.load(Ordering::Acquire) > BamConnectionState::Connecting as u8 {
             return Err(ProxyError::BamEnabled);
         }
-        let new_fee_info = Arc::new(BlockBuilderFeeInfo {
+        // Yuca: the same value keeps its Arc.
+        let new_fee_info = Self::next_block_builder_fee_info(
+            &current,
             block_builder,
-            block_builder_commission: block_builder_info.commission,
-        });
+            block_builder_info.commission,
+        );
         if !Self::try_publish_block_builder_fee_info(block_builder_fee_info, &current, new_fee_info)
         {
             return Err(ProxyError::BamEnabled);
         }
         Ok(())
+    }
+
+    /// `current` itself if unchanged: the BAM scheduler tells a new fee info by its pointer, and
+    /// for one it lets its work in flight drain and cranks the tip programs again.
+    fn next_block_builder_fee_info(
+        current: &Arc<BlockBuilderFeeInfo>,
+        block_builder: Pubkey,
+        block_builder_commission: u64,
+    ) -> Arc<BlockBuilderFeeInfo> {
+        if current.block_builder == block_builder
+            && current.block_builder_commission == block_builder_commission
+        {
+            return Arc::clone(current);
+        }
+        Arc::new(BlockBuilderFeeInfo {
+            block_builder,
+            block_builder_commission,
+        })
     }
 
     fn try_publish_block_builder_fee_info(
@@ -794,7 +839,7 @@ impl BlockEngineStage {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use {super::*, solana_signer::Signer};
 
     fn config(block_engine_url: &str) -> BlockEngineConfig {
         BlockEngineConfig {
@@ -872,6 +917,73 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    /// Connects to a closed port with BAM connected: under BAM the stage yields without trying,
+    /// under Yuca it tries (and fails) as it would without BAM.
+    async fn connect_with_bam_connected(yuca_mode: bool) -> crate::proxy::Result<()> {
+        let local_config = BlockEngineConfig {
+            block_engine_url: "http://127.0.0.1:1".to_string(),
+            disable_block_engine_autoconfig: true,
+            trust_packets: false,
+        };
+        let keypair = Arc::new(solana_keypair::Keypair::new());
+        let cluster_info = Arc::new(ClusterInfo::new(
+            solana_gossip::contact_info::ContactInfo::new_localhost(
+                &keypair.pubkey(),
+                solana_time_utils::timestamp(),
+            ),
+            keypair,
+            solana_net_utils::SocketAddrSpace::Unspecified,
+        ));
+        let (bundle_tx, _bundle_rx) = crossbeam_channel::unbounded();
+        let (packet_tx, _packet_rx) = agave_wake_channel::unbounded();
+        let (banking_packet_sender, _banking_packet_rx) =
+            crate::banking_channels::channel_for_test();
+        let bam_enabled = Arc::new(AtomicU8::new(BamConnectionState::Connected as u8));
+        let ctx = StageContext {
+            block_engine_config: Arc::new(ArcSwap::from_pointee(local_config.clone())),
+            cluster_info,
+            bundle_tx,
+            yuca_bundle_tee: None,
+            packet_tx,
+            banking_packet_sender,
+            exit: Arc::new(AtomicBool::new(false)),
+            block_builder_fee_info: Arc::new(ArcSwap::from_pointee(BlockBuilderFeeInfo::default())),
+            shredstream_receiver_address: Arc::new(ArcSwap::from_pointee(None)),
+            bam_enabled: yuca_hooks::block_engine_bam_state(yuca_mode, &bam_enabled),
+        };
+        BlockEngineStage::connect_auth_and_stream_maybe_autoconfig(&ctx, &local_config).await
+    }
+
+    #[tokio::test]
+    async fn block_engine_stays_connected_in_yuca_mode() {
+        assert!(connect_with_bam_connected(false).await.is_ok());
+        assert!(matches!(
+            connect_with_bam_connected(true).await,
+            Err(ProxyError::BlockEngineConnectionError(_))
+        ));
+    }
+
+    #[test]
+    fn unchanged_block_builder_fee_info_keeps_its_arc() {
+        let block_builder = Pubkey::new_unique();
+        let fee_info = ArcSwap::from_pointee(BlockBuilderFeeInfo {
+            block_builder,
+            block_builder_commission: 5,
+        });
+        let current = fee_info.load_full();
+        let same = BlockEngineStage::next_block_builder_fee_info(&current, block_builder, 5);
+        assert!(BlockEngineStage::try_publish_block_builder_fee_info(
+            &fee_info, &current, same
+        ));
+        assert!(Arc::ptr_eq(&fee_info.load(), &current));
+
+        let changed = BlockEngineStage::next_block_builder_fee_info(&current, block_builder, 6);
+        assert!(BlockEngineStage::try_publish_block_builder_fee_info(
+            &fee_info, &current, changed
+        ));
+        assert_eq!(fee_info.load().block_builder_commission, 6);
     }
 
     #[test]

@@ -1483,6 +1483,7 @@ mod tests {
             bam_enabled.clone(),
             bundle_receiver,
             response_sender.clone(),
+            Arc::default(),
             bank_forks.read().unwrap().sharable_banks(),
             None,
             HashSet::default(),
@@ -1634,6 +1635,32 @@ mod tests {
             .unwrap();
         test_receive_all(&mut scheduler_controller, &decision);
         assert_eq!(scheduler_controller.container.queue_size(), 1);
+
+        // BAM hands the block back mid-slot (a Yuca reclaim): what was buffered is scheduled.
+        scheduler_controller
+            .bam_enabled
+            .store(BamConnectionState::Disconnected as u8, Ordering::Release);
+        let now = Instant::now();
+        let cost_pacer = CostPacer {
+            block_limit: u64::MAX,
+            shared_block_cost: SharedBlockCost::new(0),
+            detection_time: now.checked_sub(Duration::from_secs(1)).unwrap(),
+            fill_time: None,
+        };
+        assert_eq!(
+            scheduler_controller
+                .process_transactions(&decision, Some(&cost_pacer), &now)
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            test_frame.consume_work_receivers[0]
+                .try_recv()
+                .unwrap()
+                .ids
+                .len(),
+            1
+        );
     }
 }
 

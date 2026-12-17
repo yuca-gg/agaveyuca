@@ -1,5 +1,8 @@
 use {
-    crate::{bam_dependencies::BamConnectionState, proxy::HeartbeatEvent},
+    crate::{
+        bam_dependencies::BamConnectionState, proxy::HeartbeatEvent, yuca_config::YucaControl,
+        yuca_hooks::YucaTpuGrace,
+    },
     arc_swap::ArcSwap,
     crossbeam_channel::{Receiver, RecvError, TrySendError, select, tick},
     solana_gossip::{cluster_info::ClusterInfo, contact_info::Protocol},
@@ -89,6 +92,8 @@ impl FetchStageManager {
         exit: Arc<AtomicBool>,
         bam_enabled: Arc<AtomicU8>,
         bam_tpu_info: Arc<ArcSwap<Option<(SocketAddr, SocketAddr)>>>,
+        // Some in Yuca mode: a lost builder's TPU gets a grace period.
+        yuca: Option<Arc<YucaControl>>,
     ) -> Self {
         let my_fallback_contact_info = cluster_info.my_contact_info();
         let t_hdl = Builder::new()
@@ -107,6 +112,7 @@ impl FetchStageManager {
                     cluster_info,
                     MAX_TIME_BETWEEN_RELAYER_HEARTBEATS,
                     RELAYER_TPU_ENABLE_DELAY,
+                    yuca.map(YucaTpuGrace::new),
                 );
 
                 // Setup ticks for periodic evaluation and metrics
@@ -200,6 +206,9 @@ struct FetchStageTpuStateMachine {
 
     /// Last TPU report time
     last_tpu_report: Instant,
+
+    /// Yuca mode: keeps a lost builder's TPU advertised for a while
+    yuca_tpu_grace: Option<YucaTpuGrace>,
 }
 
 impl FetchStageTpuStateMachine {
@@ -211,6 +220,7 @@ impl FetchStageTpuStateMachine {
         cluster_info: Arc<ClusterInfo>,
         max_time_between_relayer_heartbeats: Duration,
         relayer_tpu_enable_delay: Duration,
+        yuca_tpu_grace: Option<YucaTpuGrace>,
     ) -> Self {
         Self {
             tpu_packet_sender,
@@ -224,6 +234,7 @@ impl FetchStageTpuStateMachine {
             max_time_between_relayer_heartbeats,
             relayer_tpu_enable_delay,
             last_tpu_report: Instant::now() - TPU_REPORT_INTERVAL,
+            yuca_tpu_grace,
         }
     }
 
@@ -282,7 +293,15 @@ impl FetchStageTpuStateMachine {
 
         // Increment the state machine using latest gathered data
         let prev_state = self.current_tpu_state;
-        self.current_tpu_state = self.get_next_tpu_state();
+        let next_state = self.get_next_tpu_state();
+        let hold = self.yuca_tpu_grace.as_mut().is_some_and(|grace| {
+            grace.hold(
+                prev_state.tpu_type == TpuConnectionType::Bam,
+                next_state.tpu_type == TpuConnectionType::Bam,
+                Instant::now(),
+            )
+        });
+        self.current_tpu_state = if hold { prev_state } else { next_state };
 
         let state_changed = prev_state != self.current_tpu_state;
         let report_due = Instant::now().duration_since(self.last_tpu_report) >= TPU_REPORT_INTERVAL;
@@ -303,11 +322,11 @@ impl FetchStageTpuStateMachine {
                 let _ = self.gossip_current_tpu_state();
                 succeeded = false;
             }
-            self.tpu_packet_sender.forward.store(
-                self.current_tpu_state.tpu_type == TpuConnectionType::Original,
-                Ordering::Relaxed,
-            );
         }
+        // Every tick: a Yuca grace starting or ending changes it without a state change.
+        self.tpu_packet_sender
+            .forward
+            .store(self.should_forward_packets(), Ordering::Relaxed);
 
         if state_changed || report_due {
             datapoint_info!(
@@ -319,6 +338,9 @@ impl FetchStageTpuStateMachine {
                 ),
                 ("previous_tpu", format!("{:?}", prev_state.tpu_type), String)
             );
+            if let Some(grace) = &mut self.yuca_tpu_grace {
+                grace.report(Instant::now());
+            }
             self.last_tpu_report = Instant::now();
         }
 
@@ -373,6 +395,16 @@ impl FetchStageTpuStateMachine {
         true
     }
 
+    /// Whether TPU packets go to sigverify: while the original TPU is advertised, while the
+    /// Yuca grace holds a builder's TPU, since the block is then this validator's own, and
+    /// while the Yuca connection forwards them to the builder.
+    fn should_forward_packets(&self) -> bool {
+        matches!(self.current_tpu_state.tpu_type, TpuConnectionType::Original)
+            || self
+                .yuca_tpu_grace
+                .as_ref()
+                .is_some_and(YucaTpuGrace::takes_packets)
+    }
     /// Update gossip TPU addresses based on current state
     fn gossip_current_tpu_state(&self) -> bool {
         info!(
@@ -485,6 +517,10 @@ mod tests {
     }
 
     fn setup_test() -> TestContext {
+        setup_test_with_yuca(None)
+    }
+
+    fn setup_test_with_yuca(yuca: Option<Arc<YucaControl>>) -> TestContext {
         let cluster_info = new_test_cluster_info();
         let bam_enabled = Arc::new(AtomicU8::new(BamConnectionState::Disconnected as u8));
         let original_tpu_info = TpuState {
@@ -506,6 +542,7 @@ mod tests {
             cluster_info.clone(),
             HEARTBEAT_CHECK_INTERVAL,
             TEST_RELAYER_TPU_ENABLE_DELAY,
+            yuca.map(YucaTpuGrace::new),
         );
 
         TestContext {
@@ -625,6 +662,63 @@ mod tests {
         assert!(brain.state_machine_tick());
 
         // Should have switched back to original and packets should be forwarded
+        check_state(&mut brain, &cluster_info, &packet_rx, original);
+    }
+
+    #[test]
+    fn test_yuca_holds_lost_builder_tpu_until_disabled() {
+        let control = Arc::new(YucaControl::new(
+            crate::yuca_config::YucaConfig::parse("127.0.0.1:9000").unwrap(),
+        ));
+        let TestContext {
+            cluster_info,
+            bam_enabled,
+            original_tpu_info: original,
+            bam_tpu_info,
+            packet_rx,
+            mut brain,
+        } = setup_test_with_yuca(Some(control.clone()));
+
+        bam_enabled.store(BamConnectionState::Connected as u8, Ordering::Relaxed);
+        let builder_tpu_addr: SocketAddr = "127.0.0.1:7000".parse().unwrap();
+        let builder_tpu_fwd_addr: SocketAddr = "127.0.0.1:7001".parse().unwrap();
+        bam_tpu_info.store(Arc::new(Some((builder_tpu_addr, builder_tpu_fwd_addr))));
+        assert!(brain.state_machine_tick());
+        let expected_builder = TpuState {
+            tpu_type: TpuConnectionType::Bam,
+            addr: SocketAddr::new(builder_tpu_addr.ip(), builder_tpu_addr.port() + 6),
+            fwd_addr: SocketAddr::new(builder_tpu_fwd_addr.ip(), builder_tpu_fwd_addr.port() + 6),
+        };
+        check_state(&mut brain, &cluster_info, &packet_rx, expected_builder);
+
+        // The builder takes this validator's own transactions forwarded: they go to sigverify
+        // for the Yuca client to send, the builder's TPU still advertised.
+        control.set_forwards_txns(true);
+        assert!(brain.state_machine_tick());
+        check_sending_packet(&mut brain, &packet_rx, true);
+        control.set_forwards_txns(false);
+        assert!(brain.state_machine_tick());
+        check_sending_packet(&mut brain, &packet_rx, false);
+        assert_eq!(brain.current_tpu_state, expected_builder);
+
+        // The builder is lost: gossip keeps its TPU, the block is this validator's own.
+        bam_enabled.store(BamConnectionState::Disconnected as u8, Ordering::Relaxed);
+        bam_tpu_info.store(Arc::new(None));
+        assert!(brain.state_machine_tick());
+        assert_eq!(brain.current_tpu_state, expected_builder);
+        assert_eq!(
+            cluster_info.my_contact_info().tpu(Protocol::QUIC),
+            Some(expected_builder.addr)
+        );
+        assert_eq!(
+            cluster_info.my_contact_info().tpu_forwards(Protocol::QUIC),
+            Some(expected_builder.fwd_addr)
+        );
+        check_sending_packet(&mut brain, &packet_rx, true);
+
+        // Disabled: this validator's own TPU at once.
+        control.update(Some(false), None).unwrap();
+        assert!(brain.state_machine_tick());
         check_state(&mut brain, &cluster_info, &packet_rx, original);
     }
 
