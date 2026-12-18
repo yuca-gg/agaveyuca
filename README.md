@@ -11,9 +11,10 @@ builds that slot and the rest of the leader window itself.
 Your validator keeps a session with the builder, authenticated with its
 identity key. While the builder is active, gossip advertises the
 builder's TPU as yours, and the bundles from your Block Engine are
-forwarded to it. Through your leader windows, the transactions your
-validator receives on its own (from the Block Engine outside bundles,
-and on its own TPU), up to 4096 bytes, go to the builder too.
+forwarded to it. From 20 slots before each of your leader windows to
+its end, the transactions your validator receives on its own (from the
+Block Engine outside bundles, and on its own TPU), up to 4096 bytes, go
+to the builder too.
 
 The current release, `v4.5.1-jito+agaveyuca.1`, is jito-solana
 `v4.5.1-jito` with the client, on branch `v4.5.1-jito+agaveyuca` of this
